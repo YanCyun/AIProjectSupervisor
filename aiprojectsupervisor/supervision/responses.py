@@ -1,0 +1,250 @@
+"""Provider completion and deterministic response normalization."""
+import json
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+
+DECODER_VERSION = "2"
+SCHEMA_VERSION = "2"
+PROMPT_VERSION = "2"
+VERDICTS = ("APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE")
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+FINDING_STRINGS = ("id", "category", "file", "description", "evidence", "expected", "fix", "requirement_id")
+DEVELOPER_LISTS = ("changed_files", "tests_executed", "test_results", "known_limitations", "unresolved_issues")
+
+
+class Failure(StrEnum):
+    TRANSPORT_ERROR = "TRANSPORT_ERROR"
+    OUTPUT_TRUNCATED = "OUTPUT_TRUNCATED"
+    INCOMPLETE_STREAM = "INCOMPLETE_STREAM"
+    FINAL_MESSAGE_MISSING = "FINAL_MESSAGE_MISSING"
+    INVALID_JSON = "INVALID_JSON"
+    AMBIGUOUS_RESPONSE = "AMBIGUOUS_RESPONSE"
+    SCHEMA_VALIDATION_FAILED = "SCHEMA_VALIDATION_FAILED"
+    SEMANTIC_VALIDATION_FAILED = "SEMANTIC_VALIDATION_FAILED"
+    EVIDENCE_INCOMPLETE = "EVIDENCE_INCOMPLETE"
+
+
+class ResponseError(ValueError):
+    def __init__(self, detail: Failure):
+        super().__init__(detail.value)
+        self.detail = detail
+
+
+STRING = {"type": "string"}
+
+
+def object_schema(properties: dict) -> dict:
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+def array_schema(items: dict) -> dict:
+    return {"type": "array", "items": items}
+
+
+ROLE_SCHEMAS = {
+    "developer": object_schema({
+        "implementation_summary": STRING,
+        **{key: array_schema(STRING) for key in DEVELOPER_LISTS},
+        "candidate_commit": {"type": "null"},
+        "completion_claim": {"type": "boolean"},
+        "edits": array_schema(object_schema({"path": STRING, "content": {"type": ["string", "null"]}})),
+    }),
+    "reviewer": object_schema({
+        "verdict": {"type": "string", "enum": list(VERDICTS)},
+        "findings": array_schema(object_schema({
+            **{key: STRING for key in FINDING_STRINGS},
+            "severity": {"type": "string", "enum": list(SEVERITIES)},
+            "lines": {"type": ["array", "null"], "items": {"type": "integer"}},
+        })),
+    }),
+}
+
+ROLE_EXAMPLES = {
+    "developer": {"implementation_summary": "Describe verified edits", "changed_files": [],
+                  "tests_executed": [], "test_results": [], "known_limitations": [],
+                  "unresolved_issues": [], "candidate_commit": None, "completion_claim": False, "edits": []},
+    "reviewer": {"verdict": "INCONCLUSIVE", "findings": []},
+}
+
+
+def unique(items: list) -> dict:
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+        result[key] = value
+    return result
+
+
+def reject_constant(_value):
+    raise ResponseError(Failure.INVALID_JSON)
+
+
+JSON = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject_constant)
+FENCE = re.compile(r"```(?:json)?[ \t]*\n(.+?)\n```", re.DOTALL)
+
+
+def normalize(text: str) -> dict:
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").strip()
+    if fence := FENCE.fullmatch(text):
+        text = fence[1].strip()
+    try:
+        value, end = JSON.raw_decode(text)
+    except (json.JSONDecodeError, RecursionError):
+        raise ResponseError(Failure.INVALID_JSON) from None
+    tail = text[end:].strip()
+    if tail:
+        try:
+            JSON.raw_decode(tail)
+        except (json.JSONDecodeError, RecursionError):
+            raise ResponseError(Failure.INVALID_JSON) from None
+        raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+    if not isinstance(value, dict):
+        raise ResponseError(Failure.SCHEMA_VALIDATION_FAILED)
+    return value
+
+
+@dataclass(frozen=True)
+class Decoded:
+    text: str
+    model: str | None = None
+
+
+def public_model(value) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"(?:gpt|o[134]|claude|gemini)[a-zA-Z0-9_.-]{1,70}", value):
+        return value
+    return None
+
+
+def events(data: bytes):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError:
+        raise ResponseError(Failure.INVALID_JSON) from None
+    ids = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = JSON.decode(line)
+        except (json.JSONDecodeError, RecursionError):
+            raise ResponseError(Failure.INCOMPLETE_STREAM) from None
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise ResponseError(Failure.INVALID_JSON)
+        identity = event.get("id")
+        if isinstance(identity, str):
+            previous = ids.get(identity)
+            if previous is not None:
+                if previous != event:
+                    raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+                continue
+            ids[identity] = event
+        yield event
+
+
+def one_message(messages: dict) -> Decoded:
+    if not messages:
+        raise ResponseError(Failure.FINAL_MESSAGE_MISSING)
+    if len(messages) != 1:
+        raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+    item = next(iter(messages.values()))
+    if not item.text.strip():
+        raise ResponseError(Failure.FINAL_MESSAGE_MISSING)
+    return item
+
+
+def codex_events(data: bytes) -> Decoded:
+    completed = False
+    messages = {}
+    for event in events(data):
+        kind = event["type"]
+        if kind in {"turn.failed", "error"}:
+            raise ResponseError(Failure.INCOMPLETE_STREAM)
+        if kind == "turn.completed":
+            if completed:
+                raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            completed = True
+        item = event.get("item")
+        if kind in {"item.started", "item.updated", "item.completed"} and isinstance(item, dict):
+            if item.get("type") in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
+                raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
+            if kind == "item.completed" and item.get("type") == "agent_message":
+                if completed or not isinstance(item.get("text"), str):
+                    raise ResponseError(Failure.INCOMPLETE_STREAM)
+                key = item.get("id")
+                if not isinstance(key, str):
+                    raise ResponseError(Failure.INCOMPLETE_STREAM)
+                message = Decoded(item["text"], public_model(item.get("model")))
+                if key in messages and messages[key] != message:
+                    raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+                messages[key] = message
+    if not completed:
+        raise ResponseError(Failure.INCOMPLETE_STREAM)
+    return one_message(messages)
+
+
+def copilot_events(data: bytes) -> Decoded:
+    turn = None
+    completed = False
+    messages = {}
+    deltas = {}
+    for event in events(data):
+        kind = event["type"]
+        payload = event.get("data", {})
+        if not isinstance(payload, dict):
+            raise ResponseError(Failure.INVALID_JSON)
+        if kind in {"session.error", "abort"} or (kind == "session.idle" and payload.get("aborted")):
+            raise ResponseError(Failure.INCOMPLETE_STREAM)
+        if kind == "assistant.usage" and (
+            payload.get("finishReason") in ("length", "content_filter")
+            or payload.get("contentFilterTriggered") is True
+        ):
+            raise ResponseError(Failure.OUTPUT_TRUNCATED)
+        if kind.startswith("tool.") or payload.get("toolRequests"):
+            raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
+        if kind == "assistant.turn_start":
+            if turn is not None or not isinstance(payload.get("turnId"), str):
+                raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            turn = payload["turnId"]
+        if kind == "assistant.turn_end":
+            if completed or turn is None or payload.get("turnId") != turn:
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
+            completed = True
+        if kind in {"assistant.message_delta", "assistant.message"}:
+            key = payload.get("messageId")
+            if completed or turn is None or payload.get("turnId", turn) != turn or not isinstance(key, str):
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
+            if kind == "assistant.message_delta":
+                fragment = payload.get("deltaContent")
+                if key in messages or not isinstance(fragment, str):
+                    raise ResponseError(Failure.INCOMPLETE_STREAM)
+                deltas.setdefault(key, []).append(fragment)
+                continue
+            # A final envelope binds any collected fragments to the message id.
+            assembled = "".join(deltas.get(key, ()))
+            final = payload.get("content")
+            if final is None and assembled:
+                final = assembled
+            if not isinstance(final, str):
+                raise ResponseError(Failure.FINAL_MESSAGE_MISSING)
+            if assembled and assembled != final:
+                raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            message = Decoded(final, public_model(payload.get("model")))
+            if key in messages and messages[key] != message:
+                raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            messages[key] = message
+    if not completed or deltas.keys() - messages.keys():
+        raise ResponseError(Failure.INCOMPLETE_STREAM)
+    return one_message(messages)
+
+
+def decode(provider: str, data: bytes) -> Decoded:
+    if provider == "codex":
+        return codex_events(data)
+    if provider == "copilot":
+        return copilot_events(data)
+    try:
+        return Decoded(data.decode("utf-8-sig"))
+    except UnicodeError:
+        raise ResponseError(Failure.INVALID_JSON) from None

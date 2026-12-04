@@ -1,10 +1,9 @@
-import json
-import re
 from pathlib import Path
 from typing import Protocol
 
 from ..agent import Request, Result, Status
 from .policy import PolicyViolation, content_check, relative_path
+from .responses import DEVELOPER_LISTS, FINDING_STRINGS, SEVERITIES, VERDICTS, Failure, ResponseError, normalize
 from .tasks import canonical
 
 
@@ -13,8 +12,9 @@ class Role(Protocol):
 
 
 class RoleFailure(ValueError):
-    def __init__(self, status: Status):
+    def __init__(self, status: Status, detail: str | None = None):
         self.status = status
+        self.detail = detail
         super().__init__(status.value)
 
 
@@ -37,27 +37,19 @@ class FixtureRole:
         return Result("mock", Status.SUCCEEDED, response=canonical(answer).decode())
 
 
-def body(result: Result, max_bytes: int, *, json_fence=False) -> dict:
+def body(result: Result, max_bytes: int) -> dict:
     if result.status != Status.SUCCEEDED:
-        raise RoleFailure(result.status)
+        raise RoleFailure(result.status, result.error)
     if not isinstance(result.response, str):
-        raise RoleFailure(Status.INVALID_RESPONSE)
+        raise RoleFailure(Status.INVALID_RESPONSE, Failure.FINAL_MESSAGE_MISSING)
     data = result.response.encode()
     if len(data) > max_bytes:
-        raise RoleFailure(Status.OUTPUT_LIMIT)
+        raise RoleFailure(Status.OUTPUT_LIMIT, Failure.OUTPUT_TRUNCATED)
     content_check(data)
-    if json_fence:
-        # Accept a single complete JSON code block without any surrounding prose.
-        fence = re.fullmatch(rb"```(?:json)?[ \t]*\r?\n(.+?)\r?\n```", data.strip(), re.DOTALL)
-        if fence:
-            data = fence[1]
     try:
-        value = json.loads(data)
-    except ValueError as exc:
-        raise RoleFailure(Status.INVALID_RESPONSE) from exc
-    if not isinstance(value, dict):
-        raise RoleFailure(Status.INVALID_RESPONSE)
-    return value
+        return normalize(result.response)
+    except ResponseError as exc:
+        raise RoleFailure(Status.INVALID_RESPONSE, exc.detail) from None
 
 
 def developer_response(result: Result, max_bytes: int) -> dict:
@@ -67,46 +59,50 @@ def developer_response(result: Result, max_bytes: int) -> dict:
         or type(value.get("completion_claim")) is not bool
         or not isinstance(value.get("edits"), list)
     ):
-        raise RoleFailure(Status.INVALID_RESPONSE)
+        raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     for edit in value["edits"]:
         if not isinstance(edit, dict) or set(edit) != {"path", "content"} or not isinstance(edit["path"], str):
-            raise RoleFailure(Status.INVALID_RESPONSE)
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
         relative_path(edit["path"])
         if edit["content"] is not None and not isinstance(edit["content"], str):
-            raise RoleFailure(Status.INVALID_RESPONSE)
-    for field in ("changed_files", "tests_executed", "test_results", "known_limitations", "unresolved_issues"):
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
+    for field in DEVELOPER_LISTS:
         if not isinstance(value.get(field), list) or not all(isinstance(s, str) for s in value[field]):
-            raise RoleFailure(Status.INVALID_RESPONSE)
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     if value.get("candidate_commit") is not None:
         raise PolicyViolation("only the supervisor may create the candidate commit")
     return value
 
 
 def review_response(result: Result, max_bytes: int) -> dict:
-    value = body(result, max_bytes, json_fence=True)
-    if value.get("verdict") not in {"APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE"}:
-        raise RoleFailure(Status.INVALID_RESPONSE)
+    value = body(result, max_bytes)
+    if value.get("verdict") not in VERDICTS:
+        raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     findings = value.get("findings")
     if not isinstance(findings, list):
-        raise RoleFailure(Status.INVALID_RESPONSE)
-    strings = {"id", "category", "file", "description", "evidence", "expected", "fix", "requirement_id"}
+        raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     ids = set()
     for finding in findings:
         if not isinstance(finding, dict) or any(
-            not isinstance(finding.get(key), str) for key in strings
+            not isinstance(finding.get(key), str) for key in FINDING_STRINGS
         ):
-            raise RoleFailure(Status.INVALID_RESPONSE)
-        if finding["id"] in ids or finding.get("severity") not in {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}:
-            raise RoleFailure(Status.INVALID_RESPONSE)
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
+        if finding.get("severity") not in SEVERITIES:
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
+        if not finding["id"].strip() or finding["id"] in ids:
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SEMANTIC_VALIDATION_FAILED)
         ids.add(finding["id"])
         if finding["file"]:
-            relative_path(finding["file"])
+            try:
+                relative_path(finding["file"])
+            except PolicyViolation:
+                raise RoleFailure(Status.INVALID_RESPONSE, Failure.SEMANTIC_VALIDATION_FAILED) from None
         lines = finding.get("lines")
         if lines is not None and (
             not isinstance(lines, list) or len(lines) != 2 or any(type(n) is not int or n < 1 for n in lines)
             or lines[0] > lines[1]
         ):
-            raise RoleFailure(Status.INVALID_RESPONSE)
+            raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     return {"verdict": value["verdict"], "findings": findings}
 
 
