@@ -3,7 +3,7 @@ from typing import Protocol
 
 from ..agent import Request, Result, Status
 from .policy import PolicyViolation, content_check, relative_path
-from .responses import DEVELOPER_LISTS, FINDING_STRINGS, SEVERITIES, VERDICTS, Failure, ResponseError, normalize
+from .responses import DEVELOPER_LISTS, FINDING_STRINGS, ROLE_SCHEMAS, SEVERITIES, VERDICTS, Failure, ResponseError, normalize
 from .tasks import canonical
 
 
@@ -55,7 +55,8 @@ def body(result: Result, max_bytes: int) -> dict:
 def developer_response(result: Result, max_bytes: int) -> dict:
     value = body(result, max_bytes)
     if (
-        not isinstance(value.get("implementation_summary"), str)
+        set(value) != set(ROLE_SCHEMAS["developer"]["required"])
+        or not isinstance(value.get("implementation_summary"), str)
         or type(value.get("completion_claim")) is not bool
         or not isinstance(value.get("edits"), list)
     ):
@@ -76,15 +77,17 @@ def developer_response(result: Result, max_bytes: int) -> dict:
 
 def review_response(result: Result, max_bytes: int) -> dict:
     value = body(result, max_bytes)
-    if value.get("verdict") not in VERDICTS:
+    if set(value) != {"verdict", "findings"} or value.get("verdict") not in VERDICTS:
         raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     findings = value.get("findings")
     if not isinstance(findings, list):
         raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
     ids = set()
     for finding in findings:
-        if not isinstance(finding, dict) or any(
-            not isinstance(finding.get(key), str) for key in FINDING_STRINGS
+        if (
+            not isinstance(finding, dict)
+            or set(finding) - {*FINDING_STRINGS, "severity", "lines"}
+            or any(not isinstance(finding.get(key), str) for key in FINDING_STRINGS)
         ):
             raise RoleFailure(Status.INVALID_RESPONSE, Failure.SCHEMA_VALIDATION_FAILED)
         if finding.get("severity") not in SEVERITIES:

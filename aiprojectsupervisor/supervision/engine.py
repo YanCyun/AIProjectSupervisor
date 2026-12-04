@@ -5,13 +5,16 @@ import time
 from functools import partial
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
-from ..agent import Result
-from ..process import Runner
+from ..agent import Status
+from ..process import ProcessResult, Runner
 from ..settings import ResourceBlocked, Settings
 from .policy import PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
-from .providers import ADAPTERS, ProviderRole, auth_reason
-from .roles import FixtureRole, Role, RoleFailure, developer_response, request_for, review_response
+from .evidence import Vault, analyze, sha
+from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt
+from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure
+from .roles import FixtureRole, Role, RoleFailure, request_for
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
 from .tasks import ACTIVE, Cancelled, EvidenceLimit, State, Store, canonical, fingerprint
 from .worktrees import (
@@ -132,33 +135,79 @@ class Supervisor:
                 "unsupported_providers": self.unavailable(task), "namespace": "bubblewrap",
                 **self.snapshot_usage(self.settings)}
 
-    def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, Result]:
+    def vault(self, task_id: str) -> Vault:
+        return Vault(self.settings, self.store, self.base / task_id / "response-evidence")
+
+    def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
         spec = task["spec"]
         invocation = task["invocations"][role] + 1
         if invocation > spec["budget"][role]:
             raise BudgetExhausted(f"{role} invocation budget exhausted")
         request = request_for(role, task, path, min(spec["budget"]["provider_timeout"], deadline - time.time()), context)
         provider = spec[role]
-        task = self.store.save(task, "invocation", {
-            "role": role, "number": invocation, "provider": provider,
-            "context_sha": fingerprint(request.prompt), "workspace": path.name,
-        }, pending=role, invocations={**task["invocations"], role: invocation})
-        self.guard(task["id"], deadline)
         factory = self.factories.get(provider)
-        if factory is None:
-            root = self.settings.private_directory(self.base / task["id"] / f"{role}-invocation-{invocation}")
-            tmp = self.settings.private_directory(root / "runner")
-            local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
-            port = ProviderRole(self.settings, provider, role, root, local_runner)
-        else:
-            port = factory(task, role, invocation)
-        result = port.run(request)
+        prompt = request.prompt if factory else provider_prompt(provider, role, request)
+        binding = {
+            "task_id": task["id"], "invocation_id": uuid4().hex,
+            "role": role, "number": invocation, "provider": provider,
+            "cli_version": None if factory else ADAPTERS[provider],
+            "baseline": spec["baseline"], "candidate": task["candidate"], "policy_sha": task["policy_sha"],
+            "context_sha": fingerprint(request.prompt), "prompt_sha": sha(prompt.encode()), "workspace": path.name,
+            "wire_format": "mock" if factory else provider, "started_at": time.time(),
+            "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA_VERSION,
+            "decoder_version": DECODER_VERSION,
+        }
+        task = self.store.save(task, "invocation", binding, pending=role,
+                               invocations={**task["invocations"], role: invocation})
+        self.guard(task["id"], deadline)
+        vault = self.vault(task["id"])
+        captured = False
+
+        def capture(raw, known=()):
+            nonlocal task, captured
+            captured = True
+            task, event = vault.capture(task, binding, raw, known)
+            if event.get("reason") == "suspected_secret":
+                raise PolicyViolation("credential pattern detected; response evidence withheld")
+            if event.get("reason") == "evidence_budget":
+                raise EvidenceLimit("raw response exceeds remaining evidence budget")
+
+        model = None
+        try:
+            if factory is None:
+                root = self.settings.private_directory(self.base / task["id"] / f"{role}-invocation-{invocation}")
+                tmp = self.settings.private_directory(root / "runner")
+                local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
+                port = ProviderRole(self.settings, provider, role, root, local_runner)
+                result = port.run(request, capture)
+                model = port.model
+            else:
+                result = factory(task, role, invocation).run(request)
+                if result.response is not None:
+                    data = result.response.encode()
+                    status = result.status if len(data) <= self.settings.output_limit else Status.OUTPUT_LIMIT
+                    if status == Status.OUTPUT_LIMIT:
+                        capture(ProcessResult(status, result.elapsed_seconds, result.exit_code))
+                        raise RoleFailure(status, Failure.OUTPUT_TRUNCATED)
+                    capture(ProcessResult(status, result.elapsed_seconds, result.exit_code or 0, data))
+        finally:
+            if not captured:
+                capture(None)
         self.guard(task["id"], deadline)
         task = self.store.save(task, "provider_result", {
             "role": role, "provider": provider, "status": result.status,
+            "invocation_id": binding["invocation_id"], "model": model,
             "exit_code": result.exit_code, "elapsed_seconds": result.elapsed_seconds,
         })
-        return task, result
+        analysis, value = analyze(role, result, self.settings.output_limit)
+        task = self.store.save(task, "response_analysis", {
+            **analysis, "invocation_id": binding["invocation_id"], "model": model,
+            "candidate": binding["candidate"], "role": role,
+        })
+        if result.status != Status.SUCCEEDED or value is None:
+            raise RoleFailure(result.status if result.status != Status.SUCCEEDED else Status.INVALID_RESPONSE,
+                              analysis.get("failure_detail"))
+        return task, value
 
     def run(self, task_id: str, *, resume=False) -> dict:
         task = self.status(task_id)
@@ -311,8 +360,7 @@ class Supervisor:
         context = {"candidate": task["candidate"], "previous_acceptance": task.get("decision") or task.get("previous_decision")}
         if task["spec"]["developer"] not in self.factories:
             context["files"] = self.development_context(task, path)
-        task, result = self.invoke(task, "developer", path, context, deadline)
-        response = developer_response(result, self.settings.output_limit)
+        task, response = self.invoke(task, "developer", path, context, deadline)
         if not clean(path):
             raise PolicyViolation("developer wrote directly to its worktree")
         try:
@@ -376,17 +424,16 @@ class Supervisor:
         if diff_sha != task["rules"]["diff_sha"]:
             raise PolicyViolation("review diff no longer matches validation evidence")
         if task.get("decision") is None:
-            task, result = self.invoke(task, "reviewer", reviewer, {
+            task, review = self.invoke(task, "reviewer", reviewer, {
                 "candidate": task["candidate"], "diff": diff, "test_evidence": task["tests"],
                 "hard_rules": task["rules"],
             }, deadline)
-            review = review_response(result, self.settings.output_limit)
             assert_worktree(reviewer, repo, task["candidate"])
             if not clean(reviewer):
                 raise PolicyViolation("reviewer changed its worktree")
             decision = gate(task, task["rules"], task["tests"], review)
             decision["evidence_refs"] = [e["digest"] for e in self.store.history(task["id"])
-                                         if e["kind"] in {"candidate", "validation"} and e["data"].get("candidate") == task["candidate"]]
+                                         if e["kind"] in {"candidate", "validation", "raw_response", "response_analysis"} and e["data"].get("candidate") == task["candidate"]]
             decision["accepted_at"] = time.time() if decision["verdict"] == "ACCEPT" else None
             decision["resources"] = self.snapshot_usage(self.settings)
             task = self.store.save(task, "acceptance", decision, decision=decision, pending=None)

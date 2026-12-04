@@ -4,9 +4,10 @@ from pathlib import Path
 from ..settings import Settings
 from .engine import Supervisor
 from .providers import login_role
+from .responses import ResponseError
 
 ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
-EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline"})
+EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "reprocess"})
 
 
 def arguments(commands) -> None:
@@ -21,6 +22,9 @@ def arguments(commands) -> None:
     extension.add_argument("--seconds", type=int, required=True)
     extension.add_argument("--reason", required=True)
     extension.add_argument("--authorize", action="store_true", help="confirm explicit operator authorization")
+    reprocess = actions.add_parser("reprocess")
+    reprocess.add_argument("task_id")
+    reprocess.add_argument("invocation_id")
     create = actions.add_parser("create")
     create.add_argument("--policy", type=Path, required=True)
     for action in ACTIONS:
@@ -40,6 +44,10 @@ def selection(supervisor: Supervisor, args):
         supervisor.validate(task)
         updated = supervisor.store.extend_deadline(task, args.seconds, args.reason, authorized=args.authorize)
         return updated["deadline_extension"]
+    if args.action == "reprocess":
+        task = supervisor.store.get(task_id)
+        supervisor.validate(task)
+        return supervisor.vault(task_id).reprocess(task, args.invocation_id)
     if args.action == "cancel":
         return supervisor.store.request_cancel(task_id)
     if args.action in {"run", "resume"}:
@@ -68,10 +76,16 @@ def run(args, settings: Settings) -> int:
             return login_role(settings, args.provider, args.role)
     if args.action in EXCLUSIVE:
         with settings.execution():
-            result = selection(Supervisor(settings), args)
+            try:
+                result = selection(Supervisor(settings), args)
+            except ResponseError as error:
+                print(json.dumps({"status": error.detail}))
+                return 1
     else:
         result = selection(Supervisor(settings), args)
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    if args.action == "reprocess" and result["validation_result"] != "passed":
+        return 1
     if isinstance(result, dict):
         if result.get("state") in {"FAILED", "REJECTED", "BLOCKED", "INTERRUPTED"}:
             return 1

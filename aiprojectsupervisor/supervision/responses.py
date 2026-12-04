@@ -88,7 +88,11 @@ FENCE = re.compile(r"```(?:json)?[ \t]*\n(.+?)\n```", re.DOTALL)
 def normalize(text: str) -> dict:
     text = text.removeprefix("\ufeff").replace("\r\n", "\n").strip()
     if fence := FENCE.fullmatch(text):
+        if len(list(FENCE.finditer(text))) != 1:
+            raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
         text = fence[1].strip()
+    elif len(list(FENCE.finditer(text))) > 1:
+        raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
     try:
         value, end = JSON.raw_decode(text)
     except (json.JSONDecodeError, RecursionError):
