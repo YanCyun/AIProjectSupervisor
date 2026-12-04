@@ -74,7 +74,7 @@ class CLIAdapter:
 
 
 def failure_status(diagnostics: bytes) -> Status:
-    if re.search(rb"not (?:logged in|authenticated)|(?:please |to )?(?:log in|sign in) to|authentication (?:failed|required)|unauthorized|\b401\b", diagnostics, re.I):
+    if re.search(rb"not (?:logged in|authenticated)|(?:please |to )?(?:log in|sign in) to|authentication (?:failed|required)|no authentication information found|unauthorized|\b401\b", diagnostics, re.I):
         return Status.AUTH_REQUIRED
     if re.search(rb"rate.limit|quota|usage limit|insufficient credits|\b429\b", diagnostics, re.I):
         return Status.LIMIT_REACHED

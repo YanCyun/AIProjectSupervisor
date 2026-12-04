@@ -19,20 +19,23 @@ def build_agent(name: str, settings: Settings, runner: Runner) -> Agent:
         return MockAgent()
     env = {
         key: os.environ[key]
-        for key in ("PATH", "HOME", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR")
+        for key in ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR")
         if key in os.environ
     }
-    env["TMPDIR"] = str(runner.temporary)
-    env["XDG_CACHE_HOME"] = str(settings.private_directory(settings.runtime / "cache"))
+    # Even children that fall back to HOME use project-owned storage.
+    provider_root = settings.private_directory(settings.runtime / name)
+    home = settings.private_directory(provider_root / "home")
+    env["HOME"] = str(home)
+    for suffix in ("CACHE", "CONFIG", "DATA", "STATE"):
+        env[f"XDG_{suffix}_HOME"] = str(settings.private_directory(provider_root / suffix.lower()))
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        env[key] = str(runner.temporary)
     if name == "codex":
-        env["CODEX_SQLITE_HOME"] = str(settings.private_directory(settings.runtime / "codex-state"))
+        env["CODEX_HOME"] = str(settings.private_directory(home / ".codex"))
+        env["CODEX_SQLITE_HOME"] = str(settings.private_directory(provider_root / "sqlite"))
         return CodexAdapter(settings.executable(name), runner, settings.runtime, env)
-    env["COPILOT_HOME"] = str(settings.private_directory(settings.runtime / "copilot"))
-    env["XDG_CONFIG_HOME"] = str(settings.private_directory(settings.runtime / "config"))
-    env["XDG_DATA_HOME"] = str(settings.private_directory(settings.runtime / "data"))
-    env["XDG_STATE_HOME"] = str(settings.private_directory(settings.runtime / "state"))
+    env["COPILOT_HOME"] = str(provider_root)
     return CopilotAdapter(settings.executable(name), runner, settings.runtime, env)
-
 
 def record(path: Path, result: Result) -> None:
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)

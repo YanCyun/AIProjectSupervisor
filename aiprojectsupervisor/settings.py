@@ -52,20 +52,30 @@ class Settings:
             raise ValueError("configured executable names must be nonempty strings")
         return cls(root, volume, storage["uuid"], runtime, timeout, limit, executables)
 
-    def verify_storage(self) -> None:
-        mount = mounted_at(self.root)
+    def verify_volume(self, path: Path) -> None:
+        mount = mounted_at(path)
         if (
             mount["target"] != str(self.volume) or mount["uuid"] != self.uuid
             or "rw" not in mount["options"].split(",")
-            or self.root.stat().st_dev == Path("/").stat().st_dev
+            or path.stat().st_dev == Path("/").stat().st_dev
         ):
-            raise ValueError("expected writable project volume is not mounted")
-        if shutil.disk_usage("/").free < ROOT_MINIMUM:
-            raise ValueError("root filesystem is below the Arena reserve")
+            raise ValueError(f"expected writable project volume is not mounted at {path}")
+
+    def verify_storage(self) -> None:
+        self.verify_volume(self.root)
+        available = shutil.disk_usage("/").free
+        if available < ROOT_MINIMUM:
+            raise ValueError(
+                f"root filesystem is below the Arena reserve ({available} B free; "
+                f"{ROOT_MINIMUM} B required)"
+            )
         if shutil.disk_usage(self.volume).free < VOLUME_MINIMUM:
             raise ValueError("project volume has insufficient free space")
 
     def private_directory(self, path: Path) -> Path:
+        if not path.is_relative_to(self.runtime) or path.resolve() != path:
+            raise ValueError("runtime directory must be within the project and free of symlinks")
+        self.verify_volume(path.parent)
         path.mkdir(mode=0o700, exist_ok=True)
         info = path.lstat()
         if (
@@ -74,6 +84,7 @@ class Settings:
             or info.st_mode & 0o022
         ):
             raise ValueError("runtime directory must be owned and on the project volume")
+        self.verify_volume(path)
         return path
 
     @contextmanager
@@ -96,6 +107,7 @@ class Settings:
             or base.resolve() != base or target.stat().st_dev != self.root.stat().st_dev
         ):
             raise ValueError("workspace must be within the isolated runtime workspaces directory")
+        self.verify_volume(target)
         return target
 
     def executable(self, name: str) -> str:

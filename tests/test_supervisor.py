@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from aiprojectsupervisor.__main__ import main
+from aiprojectsupervisor.__main__ import build_agent, main
 from aiprojectsupervisor.adapters import CodexAdapter, CopilotAdapter
 from aiprojectsupervisor.agent import MockAgent, Request, Status
 from aiprojectsupervisor.process import Runner
@@ -106,6 +106,7 @@ class SupervisorTests(unittest.TestCase):
     def test_provider_errors(self):
         for diagnostic, expected in [
             ("Please log in to continue", Status.AUTH_REQUIRED),
+            ("Error: No authentication information found.", Status.AUTH_REQUIRED),
             ("429: rate limit", Status.LIMIT_REACHED),
             ("network error", Status.FAILED),
         ]:
@@ -169,6 +170,42 @@ class SupervisorTests(unittest.TestCase):
         settings = Settings(self.path, CONFIG.volume, CONFIG.uuid, runtime, 1, 4096, {})
         with self.assertRaisesRegex(ValueError, "isolated runtime"):
             settings.workspace(base / "outside")
+
+    def test_provider_homes_and_all_temp_variables_on_volume(self):
+        runtime = self.path / "runtime"
+        settings = Settings(self.path, CONFIG.volume, CONFIG.uuid, runtime, 1, 4096,
+                            {"codex": "codex", "copilot": "copilot"})
+        settings.private_directory(runtime)
+        runner = Runner(settings.private_directory(runtime / "tmp"), 4096)
+        with patch.dict(os.environ, {"HOME": "/shared", "CODEX_HOME": "/external"}):
+            codex = build_agent("codex", settings, runner).environment
+            copilot = build_agent("copilot", settings, runner).environment
+        for env in (codex, copilot):
+            for key, value in env.items():
+                if key.endswith("_HOME") or key in {"HOME", "TMPDIR", "TMP", "TEMP"}:
+                    self.assertTrue(Path(value).is_relative_to(runtime), key)
+                    self.assertEqual(os.stat(value).st_dev, self.path.stat().st_dev)
+        self.assertNotEqual(codex["HOME"], copilot["HOME"])
+
+    def test_runtime_symlink_is_rejected_before_target_creation(self):
+        target = self.path / "outside"
+        target.mkdir()
+        runtime = self.path / "runtime"
+        runtime.symlink_to(target, target_is_directory=True)
+        settings = Settings(self.path, CONFIG.volume, CONFIG.uuid, runtime, 1, 4096, {})
+        with self.assertRaisesRegex(ValueError, "free of symlinks"):
+            settings.private_directory(runtime / "tmp")
+        self.assertFalse((target / "tmp").exists())
+
+    def test_nested_mount_with_same_uuid_is_rejected(self):
+        base = self.path / "runtime"
+        base.mkdir()
+        settings = Settings(self.path, CONFIG.volume, CONFIG.uuid, base, 1, 4096, {})
+        with patch("aiprojectsupervisor.settings.mounted_at",
+                   return_value={"target": str(base), "uuid": CONFIG.uuid, "options": "rw"}):
+            with self.assertRaisesRegex(ValueError, "expected writable project volume"):
+                settings.private_directory(base / "tmp")
+        self.assertFalse((base / "tmp").exists())
 
     def test_mock_cli_structured_output_and_private_metadata_log(self):
         runtime = self.path / "runtime"
