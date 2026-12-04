@@ -27,3 +27,7 @@ Task CLI → SQLite Task/Audit → Supervisor → Policy、Worktrees、Role Port
 Git 寫入限於 Volume 上的任務專用 Git repository，測試額外使用 OS sandbox。V0.1 的 CLI、Adapter 與資源門檻維持相容。
 
 Supervisor 用角色介面從預設組裝層選擇 Provider；測試可注入 Role Port。Developer 產生受控文字提案，Supervisor 檢查後提交 Candidate。Reviewer 使用獨立的輸入和 Candidate。測試沙箱與受限的 Provider Transport 是兩條獨立路徑，V0.1 Adapter 原有入口仍可用。
+
+### V0.2 Structured Output 與 Evidence
+
+原始輸出放在 Volume 上的受限 Evidence 目錄。角色以 Provider-specific decoder 擷取完成訊息，再做無歧義正規化及 Schema／語意驗證，最後才交給 Gate。本機 reprocess 可追加新解析及狀態，保留原始回覆及失敗證據。 [Structured Output](structured-output.md) · [Evidence Schema](evidence-schema.md)

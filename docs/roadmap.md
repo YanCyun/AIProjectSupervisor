@@ -19,3 +19,5 @@ V0.1 已發布。V0.2 工作流及離線驗收已完成，真實端對端待角�
 - 設計不可變的原始回覆證據，綁定 Task、Candidate、Policy 與 Invocation。以可稽核的 Reprocessing 重用有完備來源的回覆。
 
 上述設計的版本歸屬待個別規劃。本次只新增有明確授權及稽核的期限延長。
+
+結構化輸出與 Evidence 強化已完成離線驗證。後續需在授權範圍內實驗 Copilot JSONL stdout 的版本相容性及模型輸出一致性，驗證 Codex 角色的原生 Schema 路徑，並另行規劃防竄改保管與審核後的 Gate 匯入機制。
