@@ -11,3 +11,7 @@
 提供固定範圍的 Vendor CLI、無工具提示與 OS 掛載隔離。通用對外網路政策、敵意工作負載的集中記憶體／CPU 控制及跨 Provider Fallback 留待後續獨立設計。本版只針對小型可信政策與 Synthetic Repository 驗收。
 
 正式實機之前，請從前景終端用 `task login-role developer codex` 及 `task login-role reviewer copilot` 完成獨立授權。登入資料位於 `.runtime/role-auth/<role>/<provider>/`，由 Git 忽略。V0.1 的授權檔不會自動匯入。遇到缺少授權、隔離不支援、額度不足或未知的付費風險時保持阻擋。避免在聊天或報告貼入裝置代碼及憑證。
+
+### 角色登入後的 Transport 負向複驗
+
+使用兩個獨立的合成憑證及套用實際 Transport 掛載程式。兩個 Bubblewrap 執行均確認另一角色的合成憑證及 workspace 外的合成主機檔案不可見，角色憑證與唯讀工作目錄不可改寫。各角色能在自己的隔離 HOME 和暫存建立檔案，前一角色的測試檔不會出現在後一角色的環境。此次 Copilot 的憑證格式檢查仍阻擋實機推論，因此未以此結果判定真實 Provider 的工具面已驗證。

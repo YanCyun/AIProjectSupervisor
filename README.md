@@ -76,3 +76,5 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 5. 離線 Task 可設定 Developer 與 Reviewer 均為 `mock`，並提供 `fixtures.developer` 與 `fixtures.reviewer` 的結構化結果序列。預設實機搭配為 Codex 及 Copilot。角色登入方式見安全邊界文件。
 
 [Task 生命週期](docs/task-lifecycle.md) · [Rule Engine](docs/rule-engine.md) · [Worktree 與隔離](docs/worktree-isolation.md) · [安全邊界](docs/security-model.md) · [V0.2 驗收](docs/v0.2-acceptance.md)
+
+最近一次 V0.2 Preflight 確認兩個角色的憑證權限正確，Codex 通過本地格式檢查，但 Copilot Reviewer 的設定檔無法解析。Task 保留原預算並停在 `AUTH_REQUIRED`。須先完成有效的 Reviewer 角色登入，再 Resume。 [V0.2 複驗結果](docs/v0.2-acceptance.md)
