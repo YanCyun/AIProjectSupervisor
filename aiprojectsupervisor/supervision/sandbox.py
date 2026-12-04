@@ -12,7 +12,7 @@ class SandboxUnavailable(ValueError):
     """The host cannot establish the required test boundary."""
 
 
-def sandbox_argv(workspace: Path, temporary: Path, cwd: str) -> list[str]:
+def sandbox_argv(workspace: Path, temporary: Path, cwd: str, *, network: bool = False) -> list[str]:
     bwrap = shutil.which("bwrap", path="/usr/bin:/bin")
     if not bwrap:
         raise SandboxUnavailable("Bubblewrap executable is unavailable")
@@ -27,6 +27,11 @@ def sandbox_argv(workspace: Path, temporary: Path, cwd: str) -> list[str]:
             argv += ["--symlink", str(host.readlink()), str(host)]
         elif host.is_dir():
             argv += ["--ro-bind", str(host), str(host)]
+    if network:
+        argv.append("--share-net")
+        for host in ("/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"):
+            if Path(host).exists():
+                argv.extend(("--ro-bind", host, host))
     return [*argv, "--ro-bind", str(workspace), "/workspace", "--bind", str(temporary), "/tmp",
             "--chdir", "/workspace" if cwd == "." else f"/workspace/{cwd}", "--"]
 

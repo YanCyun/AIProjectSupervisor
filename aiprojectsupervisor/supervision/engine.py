@@ -9,13 +9,14 @@ from typing import Callable
 from ..agent import Result
 from ..process import Runner
 from ..settings import ResourceBlocked, Settings
-from .policy import PolicyViolation, content_check, policy_snapshot, validate_spec
+from .policy import PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
+from .providers import ADAPTERS, ProviderRole, auth_reason
 from .roles import FixtureRole, Role, RoleFailure, developer_response, request_for, review_response
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
 from .tasks import ACTIVE, EvidenceLimit, State, Store, canonical, fingerprint
 from .worktrees import (
     assert_worktree, check_diff, clean, developer_tree, documents, edits_apply, git,
-    repo_identity, repo_prepare, review_diff, reviewer_tree, worktree_in_use,
+    file_blob, repo_identity, repo_prepare, review_diff, reviewer_tree, tree, worktree_in_use,
 )
 
 
@@ -111,8 +112,18 @@ class Supervisor:
         return {"root_free": shutil.disk_usage("/").free, "volume_free": shutil.disk_usage(settings.volume).free}
 
     def unavailable(self, task: dict) -> list:
-        return sorted({task["spec"][role] for role in ("developer", "reviewer")
-                       if task["spec"][role] not in self.factories})
+        reasons = []
+        for role in ("developer", "reviewer"):
+            provider = task["spec"][role]
+            if provider in self.factories:
+                continue
+            if provider not in ADAPTERS:
+                reasons.append(f"UNSUPPORTED: {role}/{provider}")
+                continue
+            reason = auth_reason(self.settings, provider, role)
+            if reason:
+                reasons.append(reason)
+        return reasons
 
     def preflight(self, task: dict) -> dict:
         self.settings.verify_execution_storage()
@@ -137,7 +148,15 @@ class Supervisor:
             "context_sha": fingerprint(request.prompt), "workspace": path.name,
         }, pending=role, invocations={**task["invocations"], role: invocation})
         self.guard(task["id"], deadline)
-        result = self.factories[provider](task, role, invocation).run(request)
+        factory = self.factories.get(provider)
+        if factory is None:
+            root = self.settings.private_directory(self.base / task["id"] / f"{role}-invocation-{invocation}")
+            tmp = self.settings.private_directory(root / "runner")
+            local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
+            port = ProviderRole(self.settings, provider, role, root, local_runner)
+        else:
+            port = factory(task, role, invocation)
+        result = port.run(request)
         self.guard(task["id"], deadline)
         task = self.store.save(task, "provider_result", {
             "role": role, "provider": provider, "status": result.status,
@@ -169,7 +188,7 @@ class Supervisor:
                 preflight = self.preflight(task)
                 task = self.store.save(task, "preflight", preflight)
                 if preflight["unsupported_providers"]:
-                    raise SandboxUnavailable("UNSUPPORTED role provider boundary: " + ", ".join(preflight["unsupported_providers"]))
+                    raise SandboxUnavailable(", ".join(preflight["unsupported_providers"]))
             folder = self.settings.private_directory(self.base / task_id)
             temporary = self.settings.private_directory(folder / "tmp")
             baseline = task["spec"]["baseline"]
@@ -229,9 +248,29 @@ class Supervisor:
                     task = self.store.transition(task, State.FIXING, "new candidate requested")
         return task
 
+    @staticmethod
+    def development_context(task: dict, path: Path) -> dict:
+        revision = task["candidate"] or task["spec"]["baseline"]
+        files = {}
+        for name, (mode, _, _) in tree(path, revision).items():
+            try:
+                allow_path(name, task["spec"])
+            except PolicyViolation:
+                continue
+            if mode not in {"100644", "100755"}:
+                continue
+            data = file_blob(path, revision, name)
+            if content_check(data) == "text":
+                files[name] = data.decode()
+        if len(canonical(files)) > 96 * 1024:
+            raise PolicyViolation("development context exceeds size limit")
+        return files
+
     def develop(self, task: dict, path: Path, deadline: float) -> dict:
         baseline = task["spec"]["baseline"]
         context = {"candidate": task["candidate"], "previous_acceptance": task.get("decision") or task.get("previous_decision")}
+        if task["spec"]["developer"] not in self.factories:
+            context["files"] = self.development_context(task, path)
         task, result = self.invoke(task, "developer", path, context, deadline)
         response = developer_response(result, self.settings.output_limit)
         if not clean(path):
