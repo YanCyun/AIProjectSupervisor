@@ -7,7 +7,7 @@ from .providers import login_role
 from .responses import ResponseError
 
 ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
-EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "reprocess"})
+EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "extend-reviewer-budget", "reprocess"})
 
 
 def arguments(commands) -> None:
@@ -22,6 +22,10 @@ def arguments(commands) -> None:
     extension.add_argument("--seconds", type=int, required=True)
     extension.add_argument("--reason", required=True)
     extension.add_argument("--authorize", action="store_true", help="confirm explicit operator authorization")
+    budget = actions.add_parser("extend-reviewer-budget")
+    budget.add_argument("task_id")
+    budget.add_argument("--reason", required=True)
+    budget.add_argument("--authorize", action="store_true", help="confirm explicit operator authorization")
     reprocess = actions.add_parser("reprocess")
     reprocess.add_argument("task_id")
     reprocess.add_argument("invocation_id")
@@ -39,6 +43,11 @@ def selection(supervisor: Supervisor, args):
         return supervisor.create(spec)
 
     task_id = args.task_id
+    if args.action == "extend-reviewer-budget":
+        task = supervisor.store.get(task_id)
+        supervisor.validate(task)
+        updated = supervisor.store.extend_reviewer_budget(task, args.reason, authorized=args.authorize)
+        return updated["reviewer_budget_extension"]
     if args.action == "extend-deadline":
         task = supervisor.store.get(task_id)
         supervisor.validate(task)

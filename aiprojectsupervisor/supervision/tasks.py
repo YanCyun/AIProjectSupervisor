@@ -155,6 +155,65 @@ class Store:
         return self.save(task, "transition", {"from": previous, "to": target, "reason": reason},
                          recovery=target in STOPS, state=target, **changes)
 
+    def completed_invalid_review(self, task: dict) -> bool:
+        if (
+            task["state"] != State.BLOCKED or task.get("resume_state") != State.REVIEWING
+            or task.get("pending") != "reviewer" or task.get("stop_reason") != "provider result: invalid_response"
+            or not task.get("candidate") or not task.get("rules") or not task.get("tests")
+            or task.get("cancel_requested")
+        ):
+            return False
+        recent = [item for item in self.history(task["id"])
+                  if item["kind"] in {"invocation", "provider_result"}]
+        if len(recent) < 2:
+            return False
+        invocation, response = recent[-2:]
+        a, b = invocation["data"], response["data"]
+        return (
+            invocation["kind"] == "invocation" and response["kind"] == "provider_result"
+            and all(row["digest"] == fingerprint(row["data"]) for row in (invocation, response))
+            and a.get("role") == b.get("role") == "reviewer"
+            and a.get("provider") == b.get("provider") == task["spec"]["reviewer"]
+            and a.get("number") == task["invocations"]["reviewer"] and b.get("status") == "succeeded"
+            and a.get("invocation_id") == b.get("invocation_id")
+        )
+
+    def invocation_limit(self, task: dict, role: str) -> int:
+        original = task["spec"]["budget"][role]
+        record = task.get("reviewer_budget_extension") if role == "reviewer" else None
+        if record is None:
+            return original
+        if (
+            record["task_id"] != task["id"] or record["original_reviewer"] != original
+            or record["new_reviewer"] != original + 1 or record["candidate"] != task["candidate"]
+            or record["policy_sha"] != task["policy_sha"] or task["spec"]["reviewer"] != "copilot"
+            or not any(e["kind"] == "reviewer_budget_extension" and e["data"] == record
+                       and e["digest"] == fingerprint(record) for e in self.history(task["id"]))
+        ):
+            raise ValueError("reviewer budget extension does not match task evidence")
+        return record["new_reviewer"]
+
+    def extend_reviewer_budget(self, task: dict, reason: str, *, authorized: bool) -> dict:
+        if authorized is not True:
+            raise ValueError("explicit operator authorization is required")
+        if not reason.strip() or len(reason) > 400:
+            raise ValueError("a bounded authorization reason is required")
+        original = task["spec"]["budget"]["reviewer"]
+        if (
+            task.get("reviewer_budget_extension") or task["spec"]["reviewer"] != "copilot"
+            or task["invocations"]["reviewer"] != original or not self.completed_invalid_review(task)
+        ):
+            raise ValueError("additional reviewer call requires an exhausted Copilot review with a completed response")
+        record = {
+            "task_id": task["id"], "candidate": task["candidate"], "policy_sha": task["policy_sha"],
+            "original_reviewer": original, "new_reviewer": original + 1,
+            "original_developer": task["spec"]["budget"]["developer"],
+            "new_developer": task["spec"]["budget"]["developer"],
+            "authorization_reason": reason, "authorized_at": time.time(),
+            "invocations_used": task["invocations"],
+        }
+        return self.save(task, "reviewer_budget_extension", record, reviewer_budget_extension=record)
+
     def effective_deadline(self, task: dict) -> float:
         original = task["started_at"] + task["spec"]["budget"]["wall_seconds"]
         extension = task.get("deadline_extension")
@@ -177,20 +236,27 @@ class Store:
             raise ValueError("extension must be between 1 and 3600 seconds")
         if not reason.strip() or len(reason) > 400:
             raise ValueError("a bounded authorization reason is required")
-        if (
-            task["state"] != State.BLOCKED or task.get("stop_reason") != "task wall time exhausted"
-            or task.get("pending") or task.get("cancel_requested") or task.get("resume_state") not in ACTIVE
-        ):
-            raise ValueError("only a deadline-blocked task with a safe checkpoint can be extended")
+        bounded_review_retry = (
+            task.get("reviewer_budget_extension") and self.completed_invalid_review(task)
+            and self.invocation_limit(task, "reviewer") > task["invocations"]["reviewer"]
+        )
+        deadline_blocked = (
+            task["state"] == State.BLOCKED and task.get("stop_reason") == "task wall time exhausted"
+            and not task.get("pending") and not task.get("cancel_requested") and task.get("resume_state") in ACTIVE
+        )
+        if not (deadline_blocked or bounded_review_retry):
+            raise ValueError("only a deadline-blocked task with a safe checkpoint or authorized review retry can be extended")
         now = time.time()
         previous = self.effective_deadline(task)
-        if previous > now:
+        if previous > now and not bounded_review_retry:
             raise ValueError("the task already has an active deadline")
+        if now + seconds <= previous:
+            raise ValueError("the new deadline must extend the previous deadline")
         history = self.history(task["id"])
-        prior = history[-1]
+        prior = next((e for e in reversed(history) if e["kind"] == "transition"), {})
         if (
-            prior["kind"] != "transition" or prior["data"].get("to") != State.BLOCKED
-            or prior["data"].get("reason") != "task wall time exhausted"
+            not prior or prior["data"].get("to") != State.BLOCKED
+            or prior["data"].get("reason") != task["stop_reason"]
             or prior["digest"] != fingerprint(prior["data"])
         ):
             raise ValueError("missing deadline-stop transition evidence")

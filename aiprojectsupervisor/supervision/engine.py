@@ -141,7 +141,7 @@ class Supervisor:
     def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
         spec = task["spec"]
         invocation = task["invocations"][role] + 1
-        if invocation > spec["budget"][role]:
+        if invocation > self.store.invocation_limit(task, role):
             raise BudgetExhausted(f"{role} invocation budget exhausted")
         request = request_for(role, task, path, min(spec["budget"]["provider_timeout"], deadline - time.time()), context)
         provider = spec[role]
@@ -289,19 +289,9 @@ class Supervisor:
             return self.store.transition(task, target, reason, resume_state=state, stop_reason=reason)
 
     def can_retry_review(self, task: dict) -> bool:
-        if (
-            task.get("resume_state") != State.REVIEWING or task.get("pending") != "reviewer"
-            or task.get("stop_reason") != "provider result: invalid_response"
-            or not task.get("candidate") or not task.get("rules") or not task.get("tests")
-            or task["invocations"]["reviewer"] >= task["spec"]["budget"]["reviewer"]
-        ):
-            return False
-        recent = [item["data"] for item in self.store.history(task["id"])
-                  if item["kind"] in {"invocation", "provider_result"}]
         return (
-            len(recent) >= 2 and recent[-2].get("role") == "reviewer"
-            and recent[-2].get("number") == task["invocations"]["reviewer"]
-            and recent[-1].get("role") == "reviewer" and recent[-1].get("status") == "succeeded"
+            self.store.completed_invalid_review(task)
+            and task["invocations"]["reviewer"] < self.store.invocation_limit(task, "reviewer")
         )
 
     def execute(self, task: dict, folder: Path, repo: Path, developer: Path, runner: Runner, deadline: float) -> dict:
@@ -332,7 +322,7 @@ class Supervisor:
                     task = self.store.transition(task, State.REJECTED, "fix round budget exhausted")
                 else:
                     for role in ("developer", "reviewer"):
-                        if task["invocations"][role] >= spec["budget"][role]:
+                        if task["invocations"][role] >= self.store.invocation_limit(task, role):
                             raise BudgetExhausted(f"{role} invocation budget exhausted")
                     task = self.store.transition(task, State.FIXING, "new candidate requested")
         return task
@@ -447,6 +437,8 @@ class Supervisor:
             raise PolicyViolation("acceptance checkpoint does not match audit evidence")
         if decision["verdict"] == "ACCEPT":
             return self.store.transition(task, State.ACCEPTED, "independent gate passed")
+        if task.get("reviewer_budget_extension") and decision["review"]["verdict"] == "REQUEST_CHANGES":
+            return self.store.transition(task, State.BLOCKED, "final reviewer requested changes; no authorized follow-up")
         if decision["review"]["verdict"] in {"BLOCKED", "INCONCLUSIVE"} or spec["manual_rules"]:
             return self.store.transition(task, State.BLOCKED, "review or manual confirmation unresolved")
         return self.store.transition(task, State.CHANGES_REQUESTED, "independent gate requested fixes")

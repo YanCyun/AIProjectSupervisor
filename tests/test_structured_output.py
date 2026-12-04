@@ -258,6 +258,41 @@ class ProviderCompatibilityE2E(unittest.TestCase):
         decision = gate(task, {"passed": False}, task["tests"], task["decision"]["review"])
         self.assertEqual(decision["verdict"], "REJECT")
 
+    def test_budget_and_deadline_extension_preserve_history_and_candidate(self):
+        self.spec["budget"] = {"reviewer": 1, "fix_rounds": 1}
+        task, _ = self.run_fixture(completion("invalid synthetic response"))
+        self.assertEqual(task["state"], State.BLOCKED)
+        store = self.supervisor.store
+        history = store.history(task["id"])
+        with self.assertRaisesRegex(ValueError, "explicit operator"):
+            store.extend_reviewer_budget(task, "fixture", authorized=False)
+        updated = store.extend_reviewer_budget(task, "fixture", authorized=True)
+        self.assertEqual(updated["invocations"], task["invocations"])
+        self.assertEqual(updated["spec"]["budget"], task["spec"]["budget"])
+        self.assertEqual(store.invocation_limit(updated, "reviewer"), 2)
+        self.assertEqual(store.invocation_limit(updated, "developer"), task["spec"]["budget"]["developer"])
+        self.assertEqual(store.history(task["id"])[:-1], history)
+        with self.assertRaisesRegex(ValueError, "additional reviewer call"):
+            store.extend_reviewer_budget(updated, "fixture", authorized=True)
+        updated = store.extend_deadline(updated, 3600, "fixture", authorized=True)
+        self.assertEqual(updated["deadline_extension"]["previous_deadline"],
+                         task["started_at"] + task["spec"]["budget"]["wall_seconds"])
+
+        def fake_provider(port, request, capture):
+            raw = ProcessResult(Status.SUCCEEDED, .01, 0, completion(CHANGES))
+            capture(raw)
+            result, port.model = from_raw("copilot", "copilot", raw)
+            return result
+
+        with patch.object(ProviderRole, "run", fake_provider):
+            final = self.supervisor.run(task["id"], resume=True)
+        self.assertEqual(final["state"], State.BLOCKED)
+        self.assertEqual(final["decision"]["review"]["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(final["candidate"], task["candidate"])
+        self.assertEqual(final["invocations"], {"developer": 1, "reviewer": 2})
+        unchanged = self.supervisor.run(task["id"], resume=True)
+        self.assertEqual(unchanged["invocations"], final["invocations"])
+
     def test_secret_is_not_written_or_disclosed(self):
         secret = "gh" + "o_" + "Z" * 36
         task, capture = self.run_fixture(completion(secret))
