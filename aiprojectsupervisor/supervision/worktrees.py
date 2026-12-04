@@ -174,7 +174,7 @@ def check_diff(path: Path, baseline: str, spec: dict, candidate: str | None = No
     return changes
 
 
-def edits_apply(path: Path, edits: list, spec: dict) -> None:
+def edits_apply(path: Path, edits: list, spec: dict, verify_mount) -> None:
     planned = []
     used = set()
     for edit in edits:
@@ -184,6 +184,10 @@ def edits_apply(path: Path, edits: list, spec: dict) -> None:
         if name in used or target.resolve() != target:
             raise PolicyViolation("duplicate path or symlink in edit")
         used.add(name)
+        ancestor = target if target.exists() else target.parent
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        verify_mount(ancestor)
         previous = target.lstat() if target.exists() else None
         if previous is not None and (not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1):
             raise PolicyViolation("edit target is not an independent regular file")

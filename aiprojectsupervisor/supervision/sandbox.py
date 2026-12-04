@@ -67,7 +67,11 @@ def gate(task: dict, rules: dict, tests: list, review: dict) -> dict:
     if not rules["passed"]:
         unresolved.append("hard rule failed")
     required = [test for test in tests if test["required"]]
-    if not required or not all(test["passed"] for test in required):
+    expected = [entry["required"] for entry in task["spec"]["tests"]]
+    if (
+        [test["required"] for test in tests] != expected
+        or not required or not all(test["passed"] for test in required)
+    ):
         unresolved.append("required test failed or missing")
     if review["verdict"] != "APPROVE":
         unresolved.append("review not approved")

@@ -54,6 +54,10 @@ def fingerprint(value) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+class Cancelled(ValueError):
+    """Operator requested cancellation."""
+
+
 class EvidenceLimit(ValueError):
     """The task has used its evidence budget."""
 
@@ -131,6 +135,10 @@ class Store:
                                   (task["id"],)).fetchone()[0]
                 if used + len(canonical(event)) > task["spec"]["budget"]["evidence_bytes"]:
                     raise EvidenceLimit("evidence budget exhausted")
+            if changes.get("state") == State.ACCEPTED:
+                row = db.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task["id"],)).fetchone()
+                if row is not None and row["cancel_requested"]:
+                    raise Cancelled("operator requested cancellation")
             cursor = db.execute("UPDATE tasks SET rev=?,data=? WHERE id=? AND rev=?",
                                 (new["rev"], canonical(new), task["id"], task["rev"]))
             if cursor.rowcount != 1:

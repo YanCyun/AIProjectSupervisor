@@ -13,7 +13,7 @@ from .policy import PolicyViolation, allow_path, content_check, policy_snapshot,
 from .providers import ADAPTERS, ProviderRole, auth_reason
 from .roles import FixtureRole, Role, RoleFailure, developer_response, request_for, review_response
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
-from .tasks import ACTIVE, EvidenceLimit, State, Store, canonical, fingerprint
+from .tasks import ACTIVE, Cancelled, EvidenceLimit, State, Store, canonical, fingerprint
 from .worktrees import (
     assert_worktree, check_diff, clean, developer_tree, documents, edits_apply, git,
     file_blob, repo_identity, repo_prepare, review_diff, reviewer_tree, tree, worktree_in_use,
@@ -22,10 +22,6 @@ from .worktrees import (
 
 class BudgetExhausted(ValueError):
     """The task has no remaining authorized execution budget."""
-
-
-class Cancelled(ValueError):
-    """Operator requested cancellation."""
 
 
 RoleFactory = Callable[[dict, str, int], Role]
@@ -198,6 +194,8 @@ class Supervisor:
             watchdog()
             repo = repo_prepare(folder, self.source(task["spec"]), baseline)
             developer = developer_tree(folder, repo, baseline)
+            self.settings.verify_volume(repo)
+            self.settings.verify_volume(developer)
             if assert_worktree(developer, repo) != (task["candidate"] or baseline) or not clean(developer):
                 raise PolicyViolation("developer worktree differs from the last checkpoint")
             return self.execute(task, folder, repo, developer, runner, deadline)
@@ -237,9 +235,11 @@ class Supervisor:
                 task = self.store.transition(task, State.VALIDATING, "candidate persisted")
             elif state == State.VALIDATING:
                 reviewer = reviewer_tree(folder, repo, task["candidate"], task["attempt"])
+                self.settings.verify_volume(reviewer)
                 task = self.validate_candidate(task, reviewer, runner, deadline)
             elif state == State.REVIEWING:
                 reviewer = reviewer_tree(folder, repo, task["candidate"], task["attempt"])
+                self.settings.verify_volume(reviewer)
                 task = self.review(task, reviewer, repo, deadline)
             elif state == State.CHANGES_REQUESTED:
                 if task["attempt"] - 1 >= spec["budget"]["fix_rounds"]:
@@ -276,7 +276,7 @@ class Supervisor:
         if not clean(path):
             raise PolicyViolation("developer wrote directly to its worktree")
         try:
-            edits_apply(path, response["edits"], task["spec"])
+            edits_apply(path, response["edits"], task["spec"], self.settings.verify_volume)
             if git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"):
                 raise PolicyViolation("unexpected ignored files in developer worktree")
             git(path, "add", "-A", "--", ".")
@@ -325,8 +325,13 @@ class Supervisor:
     def review(self, task: dict, reviewer: Path, repo: Path, deadline: float) -> dict:
         spec = task["spec"]
         baseline = spec["baseline"]
-        if not task.get("rules") or not task.get("tests"):
-            raise PolicyViolation("review has no validation checkpoint")
+        evidence = {"rules": task.get("rules"), "tests": task.get("tests"),
+                    "candidate": task["candidate"]}
+        if not any(
+            e["kind"] == "validation" and e["digest"] == fingerprint(evidence) and e["data"] == evidence
+            for e in self.store.history(task["id"])
+        ):
+            raise PolicyViolation("review has no matching validation checkpoint")
         diff, diff_sha = review_diff(reviewer, baseline, task["candidate"])
         if diff_sha != task["rules"]["diff_sha"]:
             raise PolicyViolation("review diff no longer matches validation evidence")
@@ -348,6 +353,11 @@ class Supervisor:
         self.validate(task)
         self.guard(task["id"], deadline)
         decision = task["decision"]
+        if not any(
+            e["kind"] == "acceptance" and e["digest"] == fingerprint(decision) and e["data"] == decision
+            for e in self.store.history(task["id"])
+        ):
+            raise PolicyViolation("acceptance checkpoint does not match audit evidence")
         if decision["verdict"] == "ACCEPT":
             return self.store.transition(task, State.ACCEPTED, "independent gate passed")
         if decision["review"]["verdict"] in {"BLOCKED", "INCONCLUSIVE"} or spec["manual_rules"]:
