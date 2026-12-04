@@ -18,7 +18,7 @@ from .arena import check_provider_window
 from .budget import ActiveBudgetExhausted, Meter, Paused, wait_usage
 from .credentials import observe
 from .orchestration import REGISTRY, Availability, FailureKind, Quota, classify, fallback_allowed, route
-from .policy import PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
+from .policy import NATIVE_AGENT_BLOCK, PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
 from .evidence import Vault, analyze, from_raw, sha
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
@@ -184,6 +184,8 @@ class Supervisor:
         return decision
 
     def unavailable(self, task: dict) -> list:
+        if task["spec"].get("developer_mode") == "NATIVE_AGENT":
+            return [NATIVE_AGENT_BLOCK]
         reasons = []
         roles = ("reviewer",) if task["spec"].get("fixed_candidate") else ("developer", "reviewer")
         for role in roles:
@@ -222,6 +224,8 @@ class Supervisor:
         return Vault(self.settings, self.store, self.base / task_id / "response-evidence")
 
     def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
+        if task["spec"].get("developer_mode") == "NATIVE_AGENT":
+            raise SandboxUnavailable(NATIVE_AGENT_BLOCK)
         plan = task["spec"].get("routing", {}).get(role)
         if not plan:
             return self.invoke_selected(task, role, task["spec"][role], path, context, deadline)

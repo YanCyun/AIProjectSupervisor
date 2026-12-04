@@ -4,6 +4,8 @@ from pathlib import PurePosixPath
 from .tasks import fingerprint
 
 OPERATIONS = frozenset({"add", "modify", "delete", "rename"})
+NATIVE_AGENT_BLOCK = ("SECURITY_BLOCKED: native developer tools require verified isolation "
+                      "from provider credentials and provider network access")
 from .orchestration import FALLBACK_ELIGIBLE, REGISTRY
 from .budget import limits
 
@@ -93,6 +95,17 @@ def validate_spec(raw: dict) -> dict:
         if raw.get("fixed_candidate") and (len(names) != 1 or plan["max_fallback"]):
             raise ValueError("fixed candidate trial cannot fallback")
         spec["routing"][role] = plan
+    mode = raw.get("developer_mode", "PROPOSAL")
+    if mode not in ("PROPOSAL", "NATIVE_AGENT"):
+        raise ValueError("invalid developer execution mode")
+    if mode == "NATIVE_AGENT" and (
+        spec["routing"]["developer"]["providers"] != ["codex"]
+        or spec["routing"]["developer"]["max_fallback"]
+        or spec["routing"]["developer"]["fallback_on"]
+        or raw.get("fixed_candidate") is not None
+        or "developer_tools" in raw
+    ):
+        raise ValueError("native mode requires an exclusive Codex developer and no proposal tool plan")
     spec["execution_budget"] = limits(raw.get("execution_budget", {}))
     budget = raw.get("budget", {})
     if set(budget) - BUDGET.keys():
