@@ -33,7 +33,7 @@ ACTIVE = frozenset({
 })
 TRANSITIONS = {
     State.CREATED: {State.PREFLIGHT, State.CANCELLED},
-    State.PREFLIGHT: {State.DEVELOPING},
+    State.PREFLIGHT: {State.DEVELOPING, State.DEVELOPED},
     State.DEVELOPING: {State.DEVELOPED},
     State.DEVELOPED: {State.VALIDATING},
     State.VALIDATING: {State.REVIEWING, State.CHANGES_REQUESTED},
@@ -149,6 +149,11 @@ class Store:
 
     def transition(self, task: dict, target: State, reason: str, **changes) -> dict:
         previous = State(task["state"])
+        if previous == State.PREFLIGHT and target == State.DEVELOPED and not (
+            task["spec"].get("fixed_candidate") and task.get("candidate") == task["spec"]["fixed_candidate"]
+            and task["invocations"]["developer"] == 0
+        ):
+            raise ValueError("only a bound fixed candidate may skip development")
         allowed = TRANSITIONS.get(previous, set())
         if target not in allowed and not (previous in ACTIVE and target in STOPS):
             raise ValueError(f"illegal transition {previous} → {target}")

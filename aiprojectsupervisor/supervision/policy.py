@@ -79,8 +79,15 @@ def validate_spec(raw: dict) -> dict:
     if set(budget) - BUDGET.keys():
         raise ValueError("unsupported budget field")
     spec["budget"] = {**BUDGET, **budget}
+    fixed = spec.get("fixed_candidate")
+    if fixed is not None and (
+        not isinstance(fixed, str) or not SHA.fullmatch(fixed) or fixed == spec["baseline"]
+        or spec["budget"]["developer"] != 0 or spec["budget"]["reviewer"] != 1
+        or spec["budget"]["fix_rounds"] != 0
+    ):
+        raise ValueError("fixed candidate requires an exact SHA and a single review-only budget")
     for key, value in spec["budget"].items():
-        if type(value) is not int or not (int(key != "fix_rounds") <= value <= BUDGET[key] * 4):
+        if type(value) is not int or not (int(key != "fix_rounds" and not (key == "developer" and fixed is not None)) <= value <= BUDGET[key] * 4):
             raise ValueError(f"invalid {key} budget")
     if spec["budget"]["provider_timeout"] > 600:
         raise ValueError("provider timeout exceeds 600 seconds")

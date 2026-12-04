@@ -7,7 +7,7 @@ from .providers import login_role
 from .responses import ResponseError
 
 ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
-EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "extend-reviewer-budget", "reprocess"})
+EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "extend-reviewer-budget", "reprocess", "compatibility-create"})
 
 
 def arguments(commands) -> None:
@@ -29,6 +29,9 @@ def arguments(commands) -> None:
     reprocess = actions.add_parser("reprocess")
     reprocess.add_argument("task_id")
     reprocess.add_argument("invocation_id")
+    compat = actions.add_parser("compatibility-create")
+    compat.add_argument("task_id")
+    compat.add_argument("candidate")
     create = actions.add_parser("create")
     create.add_argument("--policy", type=Path, required=True)
     for action in ACTIONS:
@@ -43,6 +46,8 @@ def selection(supervisor: Supervisor, args):
         return supervisor.create(spec)
 
     task_id = args.task_id
+    if args.action == "compatibility-create":
+        return supervisor.create_compatibility(task_id, args.candidate)
     if args.action == "extend-reviewer-budget":
         task = supervisor.store.get(task_id)
         supervisor.validate(task)

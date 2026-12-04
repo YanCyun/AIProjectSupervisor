@@ -1,6 +1,7 @@
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 from dataclasses import replace
 from functools import partial
@@ -65,6 +66,37 @@ class Supervisor:
         content_check(data)
         return self.store.create(spec, snapshot)
 
+    def create_compatibility(self, source_id: str, candidate: str) -> dict:
+        self.settings.verify_storage()
+        source = self.store.get(source_id)
+        self.validate(source)
+        decision = source.get("decision") or {}
+        if (
+            source["state"] != State.ACCEPTED or candidate != source["candidate"]
+            or decision.get("candidate") != candidate or decision.get("verdict") != "ACCEPT"
+            or not any(e["kind"] == "acceptance" and e["data"] == decision
+                       and e["digest"] == fingerprint(decision) for e in self.store.history(source_id))
+        ):
+            raise PolicyViolation("fixed candidate source evidence does not match")
+        baseline = source["spec"]["baseline"]
+        old_repo = self.base / source_id / "repository"
+        self.settings.verify_volume(old_repo)
+        if git(old_repo, "rev-parse", "refs/heads/task-candidate").decode().strip() != candidate:
+            raise PolicyViolation("fixed candidate ref does not match the authorized source")
+        root = self.settings.private_directory(self.settings.runtime / "workspaces")
+        fixture = Path(tempfile.mkdtemp(prefix="review-compat-", dir=root))
+        git(fixture, "init", "--template=", "-q", f"--object-format={'sha1' if len(candidate)==40 else 'sha256'}")
+        git(fixture, "fetch", "--no-tags", "--no-recurse-submodules", str(old_repo), candidate)
+        git(fixture, "update-ref", "refs/heads/fixed-candidate", candidate)
+        allowed = ("requirements", "acceptance_criteria", "allowed_paths", "forbidden_paths",
+                   "allowed_operations", "forbidden_operations", "tests", "semantic_rules", "manual_rules", "allow_medium")
+        spec = {key: source["spec"][key] for key in allowed}
+        return self.create({**spec, "project_id": "codex-reviewer-compatibility",
+                            "title": "Independent review of a fixed synthetic candidate",
+                            "repository": str(fixture), "baseline": baseline, "fixed_candidate": candidate,
+                            "origin_task": source_id, "developer": "codex", "reviewer": "codex",
+                            "budget": {"developer": 0, "reviewer": 1, "fix_rounds": 0}})
+
     def validate(self, task: dict) -> Path:
         spec = task["spec"]
         source = self.source(spec)
@@ -113,7 +145,8 @@ class Supervisor:
 
     def unavailable(self, task: dict) -> list:
         reasons = []
-        for role in ("developer", "reviewer"):
+        roles = ("reviewer",) if task["spec"].get("fixed_candidate") else ("developer", "reviewer")
+        for role in roles:
             provider = task["spec"][role]
             if provider in self.factories:
                 continue
@@ -275,11 +308,25 @@ class Supervisor:
             runner = Runner(temporary, self.settings.output_limit, watchdog)
             watchdog()
             repo = repo_prepare(folder, self.source(task["spec"]), baseline)
-            developer = developer_tree(folder, repo, baseline)
             self.settings.verify_volume(repo)
-            self.settings.verify_volume(developer)
-            if assert_worktree(developer, repo) != (task["candidate"] or baseline) or not clean(developer):
-                raise PolicyViolation("developer worktree differs from the last checkpoint")
+            fixed = task["spec"].get("fixed_candidate")
+            developer = None
+            if fixed:
+                if State(task["state"]) == State.PREFLIGHT:
+                    git(repo, "fetch", "--no-tags", "--no-recurse-submodules", str(self.source(task["spec"])), fixed)
+                    git(repo, "merge-base", "--is-ancestor", baseline, fixed)
+                    git(repo, "update-ref", "refs/heads/task-candidate", fixed)
+                    task = self.store.save(task, "fixed_candidate", {
+                        "candidate": fixed, "baseline": baseline, "policy_sha": task["policy_sha"],
+                    }, candidate=fixed, attempt=1)
+                    task = self.store.transition(task, State.DEVELOPED, "fixed candidate bound for independent review")
+                if task["candidate"] != fixed or git(repo, "rev-parse", "refs/heads/task-candidate").decode().strip() != fixed:
+                    raise PolicyViolation("fixed candidate changed")
+            else:
+                developer = developer_tree(folder, repo, baseline)
+                self.settings.verify_volume(developer)
+                if assert_worktree(developer, repo) != (task["candidate"] or baseline) or not clean(developer):
+                    raise PolicyViolation("developer worktree differs from the last checkpoint")
             return self.execute(task, folder, repo, developer, runner, deadline)
         except (Cancelled, KeyboardInterrupt, PolicyViolation, ResourceBlocked, SandboxUnavailable,
                 EvidenceLimit, BudgetExhausted, RoleFailure, OSError, ValueError, sqlite3.Error,
@@ -306,7 +353,7 @@ class Supervisor:
             and task["invocations"]["reviewer"] < self.store.invocation_limit(task, "reviewer")
         )
 
-    def execute(self, task: dict, folder: Path, repo: Path, developer: Path, runner: Runner, deadline: float) -> dict:
+    def execute(self, task: dict, folder: Path, repo: Path, developer: Path | None, runner: Runner, deadline: float) -> dict:
         spec = task["spec"]
         baseline = spec["baseline"]
         while State(task["state"]) in ACTIVE:
@@ -318,6 +365,8 @@ class Supervisor:
                 if task.get("candidate_ready"):
                     task = self.store.transition(task, State.DEVELOPED, "recovered candidate checkpoint", candidate_ready=False)
                 else:
+                    if developer is None:
+                        raise PolicyViolation("fixed candidate cannot invoke a developer")
                     task = self.develop(task, developer, deadline)
             elif state == State.DEVELOPED:
                 task = self.store.transition(task, State.VALIDATING, "candidate persisted")

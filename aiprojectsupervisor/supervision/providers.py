@@ -17,6 +17,7 @@ from ..agent import Request, Result, Status
 from ..process import Runner
 from ..settings import Settings
 from .evidence import from_raw
+from .arena import check_provider_window
 from .policy import PolicyViolation
 from .responses import PROMPT_VERSION, ROLE_EXAMPLES, ROLE_SCHEMAS, SCHEMA_VERSION
 from .sandbox import SandboxUnavailable, sandbox_argv
@@ -254,6 +255,7 @@ class ProviderRole:
         self.model = None
 
     def run(self, request: Request, capture) -> Result:
+        check_provider_window()
         reason = auth_reason(self.settings, self.provider, self.role)
         if reason:
             return Result(self.provider, Status.AUTH_REQUIRED, error=reason)
