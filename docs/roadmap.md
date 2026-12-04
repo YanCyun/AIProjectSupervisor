@@ -4,8 +4,8 @@
 | --- | --- |
 | V0.1 | Codex、Copilot Adapter、統一 Agent Interface |
 | V0.2 | Rule Engine、獨立驗收、Git Worktree |
-| V0.3 | Claude Adapter、Agent 切換及 Fallback |
-| V0.4 | MCP、LINE、systemd |
+| V0.3 | Claude Adapter、Agent 切換、Fallback 與內部 MCP Tool Broker |
+| V0.4 | 外部 MCP 整合、LINE、遠端任務提交與服務管理 |
 | V0.5 | 多專案管理、AI 額度調度 |
 | V1.0 | 完整 AI 專案監督平台 |
 
@@ -25,3 +25,5 @@ V0.1 已發布。V0.2 工作流及離線驗收已完成，真實端對端待角�
 使用者不續訂 Copilot Pro 時，Codex Developer + 獨立 Codex Reviewer 是長期 P0 搭配。V0.2 完成角色目錄、唯讀隔離、原生 Schema 及 Evidence Binding 的離線準備。實機驗證須另行授權。
 
 V0.3 採 Codex-first。新任務預設 Codex Developer 和獨立 Codex Reviewer，Copilot 仍可由政策選擇，Claude 先保留實驗性 transport。 [V0.3 Release Readiness](v0.3-readiness.md)
+
+V0.3 的 Developer Tool Execution 以 Brokered Agent 為驗收路徑。Native Agent 維持 SECURITY_BLOCKED。 [內部 MCP Tool Broker 驗收](v0.3-mcp-broker.md)
