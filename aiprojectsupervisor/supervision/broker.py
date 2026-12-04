@@ -72,6 +72,7 @@ class Broker:
         self.ready = 0
         self.request_ids = set()
         self.failed = False
+        self.endpoint_used = False
         self.evidence = evidence
         fd = os.open(evidence, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
         os.close(fd)
@@ -238,6 +239,10 @@ def serve(session: Broker, incoming, outgoing):
             method = request.get("method")
             raw_id = request.get("id")
             params = request.get("params", {})
+            if not isinstance(params, dict):
+                raise PolicyViolation("invalid protocol parameters")
+            # MCP transports may attach progress metadata; it never enters authorization.
+            params = {key: value for key, value in params.items() if key != "_meta"}
             if raw_id is None:
                 if method == "notifications/initialized" and session.ready == 1 and not params:
                     session.ready = 2
@@ -249,6 +254,11 @@ def serve(session: Broker, incoming, outgoing):
             if identifier in session.request_ids or len(session.request_ids) >= session.limit + 8:
                 return
             session.request_ids.add(identifier)
+            if method == "server/discover":
+                response = {"error": {"code": -32601, "message": "method not found"}}
+                outgoing.write(canonical({"jsonrpc": "2.0", "id": identifier, **response}) + b"\n")
+                outgoing.flush()
+                continue
             if method == "initialize" and session.ready == 0:
                 session.ready = 1
                 result = {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},

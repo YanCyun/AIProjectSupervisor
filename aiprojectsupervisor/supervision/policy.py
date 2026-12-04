@@ -3,8 +3,8 @@ from pathlib import PurePosixPath
 
 from .tasks import fingerprint
 
-BROKERED_AGENT_BLOCK = ("CAPABILITY_BLOCKED: Codex MCP-only inference and the isolated "
-                         "broker transport have not been verified")
+BROKERED_AGENT_BLOCK = ("CAPABILITY_BLOCKED: the production Codex tool policy and brokered "
+                         "session lifecycle have not been fully verified")
 
 OPERATIONS = frozenset({"add", "modify", "delete", "rename"})
 NATIVE_AGENT_BLOCK = ("SECURITY_BLOCKED: native developer tools require verified isolation "
