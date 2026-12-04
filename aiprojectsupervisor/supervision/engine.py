@@ -571,7 +571,8 @@ class Supervisor:
             raise PolicyViolation("developer did not produce a new candidate")
         if plan := task["spec"].get("developer_tools"):
             self.settings.verify_volume(path)
-            outputs = run_plan(plan, path, runner, partial(self.guard, task["id"], deadline))
+            outputs = run_plan(plan, path, runner, partial(self.guard, task["id"], deadline),
+                               runtime=self.settings.runtime)
             task = self.store.save(task, "developer_tools", {"results": outputs,
                                                              "plan_sha": fingerprint(plan)})
             if any(not result["passed"] and action["required"] for result, action in zip(outputs, plan)):
