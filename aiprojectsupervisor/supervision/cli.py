@@ -1,0 +1,63 @@
+import json
+from pathlib import Path
+
+from ..settings import Settings
+from .engine import Supervisor
+
+ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
+EXCLUSIVE = frozenset({"run", "resume", "cleanup"})
+
+
+def arguments(commands) -> None:
+    task = commands.add_parser("task", help="manage V0.2 supervised tasks")
+    task.add_argument("--json", action="store_true", help="emit compact JSON")
+    actions = task.add_subparsers(dest="action", required=True)
+    create = actions.add_parser("create")
+    create.add_argument("--policy", type=Path, required=True)
+    for action in ACTIONS:
+        command = actions.add_parser(action)
+        command.add_argument("task_id")
+
+
+def selection(supervisor: Supervisor, args):
+    if args.action == "create":
+        with args.policy.open("rb") as stream:
+            spec = json.loads(stream.read(161 * 1024))
+        return supervisor.create(spec)
+
+    task_id = args.task_id
+    if args.action == "cancel":
+        return supervisor.store.request_cancel(task_id)
+    if args.action in {"run", "resume"}:
+        return supervisor.run(task_id, resume=args.action == "resume")
+    if args.action == "cleanup":
+        return supervisor.cleanup(task_id)
+
+    task = supervisor.status(task_id)
+    if args.action == "preflight":
+        return supervisor.preflight(task)
+    if args.action == "history":
+        return supervisor.store.history(task_id)
+    decision = task.get("decision")
+    if args.action == "findings":
+        return decision["review"]["findings"] if decision else []
+    if args.action == "acceptance":
+        return {"state": task["state"], "valid": task["state"] == "ACCEPTED", "decision": decision}
+    if args.action == "report":
+        return {"task": task, "audit": supervisor.store.history(task_id)}
+    return {key: value for key, value in task.items() if key not in {"snapshot", "spec"}}
+
+
+def run(args, settings: Settings) -> int:
+    if args.action in EXCLUSIVE:
+        with settings.execution():
+            result = selection(Supervisor(settings), args)
+    else:
+        result = selection(Supervisor(settings), args)
+    print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    if isinstance(result, dict):
+        if result.get("state") in {"FAILED", "REJECTED", "BLOCKED", "INTERRUPTED"}:
+            return 1
+        if result.get("unsupported_providers"):
+            return 1
+    return 0

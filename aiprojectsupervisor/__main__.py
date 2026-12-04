@@ -12,6 +12,7 @@ from .adapters import CodexAdapter, CopilotAdapter
 from .agent import Agent, MockAgent, Request, Result, Status
 from .process import Runner
 from .settings import ResourceBlocked, Settings
+from .supervision import cli as task_cli
 
 
 def build_agent(name: str, settings: Settings, runner: Runner) -> Agent:
@@ -95,9 +96,12 @@ def main(argv: list[str] | None = None) -> int:
         if command == "run":
             sub.add_argument("--workspace", type=Path, required=True)
     commands.add_parser("copilot-login")
+    task_cli.arguments(commands)
     args = parser.parse_args(argv)
     try:
         settings = Settings.load(args.config, root)
+        if args.command == "task":
+            return task_cli.run(args, settings)
         with settings.execution():
             temporary = settings.private_directory(settings.runtime / "tmp")
             runner = Runner(temporary, settings.output_limit, settings.verify_execution_storage)
