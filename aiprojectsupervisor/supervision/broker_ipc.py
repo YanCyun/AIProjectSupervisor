@@ -49,16 +49,23 @@ def broker_endpoint(session, directory, seconds, *, require_mounted_peer=False):
                     raise PolicyViolation("broker peer owner differs")
                 if require_mounted_peer:
                     root = Path("/proc") / str(pid)
-                    mounted = (root / "root/broker.sock").stat()
-                    expected = endpoint.stat()
+                    try:
+                        mounted = (root / "root/broker.sock").stat()
+                        expected = endpoint.stat()
+                        peer_namespace = (root / "ns/mnt").stat().st_ino
+                        host_namespace = Path("/proc/self/ns/mnt").stat().st_ino
+                    except OSError as exc:
+                        raise PolicyViolation("broker peer mount is unavailable") from exc
                     if ((mounted.st_dev, mounted.st_ino) != (expected.st_dev, expected.st_ino)
-                            or (root / "ns/mnt").stat().st_ino == Path("/proc/self/ns/mnt").stat().st_ino):
+                            or peer_namespace == host_namespace):
                         raise PolicyViolation("broker peer does not own the provider mount")
                 if cancelled.is_set():
                     return
                 peer.settimeout(max(0.001, deadline - time.monotonic()))
                 with peer.makefile("rb") as incoming, peer.makefile("wb") as outgoing:
                     serve(session, incoming, outgoing)
+        except PolicyViolation:
+            error.append("PolicyViolation")
         except TimeoutError:
             error.append("TimeoutError")
         except (OSError, ValueError) as exc:
