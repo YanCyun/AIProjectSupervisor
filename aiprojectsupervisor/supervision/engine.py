@@ -1,3 +1,5 @@
+import os
+import resource
 import shutil
 import sqlite3
 import subprocess
@@ -12,12 +14,17 @@ from uuid import uuid4
 from ..agent import Status
 from ..process import ProcessResult, Runner
 from ..settings import ResourceBlocked, Settings
+from .arena import check_provider_window
+from .budget import ActiveBudgetExhausted, Meter, Paused, wait_usage
+from .credentials import observe
+from .orchestration import REGISTRY, Availability, FailureKind, Quota, classify, fallback_allowed, route
 from .policy import PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
 from .evidence import Vault, analyze, from_raw, sha
-from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt
+from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
+from .tools import run_plan
 from .tasks import ACTIVE, Cancelled, EvidenceLimit, State, Store, canonical, fingerprint
 from .worktrees import (
     assert_worktree, check_diff, clean, developer_tree, documents, edits_apply, git,
@@ -41,6 +48,7 @@ class Supervisor:
         self.base = settings.private_directory(settings.runtime / "tasks")
         self.store = Store(self.base / "tasks.sqlite3")
         self.factories = {"mock": self.fixture, **(factories or {})}
+        self.meter = None
 
     @staticmethod
     def fixture(task: dict, role: str, attempt: int) -> Role:
@@ -134,6 +142,10 @@ class Supervisor:
     def guard(self, task_id: str, deadline: float) -> None:
         self.settings.verify_execution_storage()
         self.settings.verify_volume(self.base / task_id)
+        if self.meter is not None:
+            self.meter.check()
+        if self.store.paused(task_id):
+            raise Paused("operator requested pause")
         if self.store.get(task_id)["cancel_requested"]:
             raise Cancelled("operator requested cancellation")
         if time.time() >= deadline:
@@ -141,13 +153,50 @@ class Supervisor:
 
     @staticmethod
     def snapshot_usage(settings: Settings) -> dict:
-        return {"root_free": shutil.disk_usage("/").free, "volume_free": shutil.disk_usage(settings.volume).free}
+        fields = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, content = line.partition(":")
+            if key in {"MemAvailable", "SwapTotal", "SwapFree"}:
+                fields[key] = int(content.split()[0])
+        return {
+            "root_free": shutil.disk_usage("/").free, "volume_free": shutil.disk_usage(settings.volume).free,
+            "available_ram_kib": fields.get("MemAvailable"),
+            "swap_used_kib": fields.get("SwapTotal", 0) - fields.get("SwapFree", 0),
+            "cpu_load": list(os.getloadavg()), "child_peak_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+        }
+
+    def routing_decision(self, task: dict, role: str, plan: dict) -> dict:
+        observations = {}
+        for provider in plan["providers"]:
+            if provider in self.factories:
+                observations[provider] = Availability(True)
+            elif provider in ADAPTERS:
+                reason = auth_reason(self.settings, provider, role)
+                failure = FailureKind.AUTH_REQUIRED if reason else None
+                if not reason and role_auth_file(self.settings, provider, role).exists():
+                    failure = observe(self.settings, provider, role)["failure"]
+                observations[provider] = Availability(True, failure, self.store.provider_quota(provider))
+            else:
+                observations[provider] = Availability(False)
+        decision = route(role, plan, observations, registry=REGISTRY,
+                         remaining=self.store.invocation_limit(task, role) - task["invocations"][role])
+        decision["task_policy_sha"] = task["policy_sha"]
+        return decision
 
     def unavailable(self, task: dict) -> list:
         reasons = []
         roles = ("reviewer",) if task["spec"].get("fixed_candidate") else ("developer", "reviewer")
         for role in roles:
             provider = task["spec"][role]
+            plan = task["spec"].get("routing", {}).get(role)
+            if plan:
+                decision = self.routing_decision(task, role, plan)
+                if decision["selected_provider"]:
+                    continue
+                rejects = decision["rejected"]
+                classification = rejects[-1]["reason"] if rejects else FailureKind.UNKNOWN
+                reasons.append(f"{classification}: {role}/{provider} is not eligible")
+                continue
             if provider in self.factories:
                 continue
             if provider not in ADAPTERS:
@@ -173,13 +222,68 @@ class Supervisor:
         return Vault(self.settings, self.store, self.base / task_id / "response-evidence")
 
     def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
+        plan = task["spec"].get("routing", {}).get(role)
+        if not plan:
+            return self.invoke_selected(task, role, task["spec"][role], path, context, deadline)
+        used = sum(e["kind"] == "provider_fallback" and e["data"].get("role") == role
+                   for e in self.store.history(task["id"]))
+        decision = self.routing_decision(task, role, plan)
+        provider = decision["selected_provider"]
+        task = self.store.save(task, "provider_routing", {"role": role, **decision})
+        if provider is None:
+            raise SandboxUnavailable("provider routing has no authorized eligible result")
+        if provider != plan["providers"][0]:
+            if used >= plan["max_fallback"]:
+                raise BudgetExhausted("fallback budget exhausted")
+            task = self.store.save(task, "provider_fallback", {
+                "role": role, "from": plan["providers"][0], "to": provider,
+                "reason": decision["rejected"][0]["reason"], "policy_sha": task["policy_sha"],
+            })
+            used += 1
+        try:
+            return self.invoke_selected(task, role, provider, path, context, deadline)
+        except RoleFailure as error:
+            task = self.store.get(task["id"])
+            history = self.store.history(task["id"])
+            last = next((e for e in reversed(history) if e["kind"] == "provider_result"), None)
+            remaining = self.store.invocation_limit(task, role) - task["invocations"][role]
+            failure = classify(error.status, error.detail)
+            alternatives = [name for name in plan["providers"] if name != provider]
+            if (
+                not alternatives or not last or last["data"].get("role") != role
+                or last["data"].get("provider") != provider
+                or not fallback_allowed(plan, failure, used, remaining)
+            ):
+                raise
+            next_plan = {**plan, "providers": alternatives, "max_fallback": 0}
+            decision = self.routing_decision(task, role, next_plan)
+            replacement = decision["selected_provider"]
+            task = self.store.save(task, "provider_routing", {"role": role, **decision})
+            if replacement is None:
+                raise
+            task = self.store.save(task, "provider_fallback", {
+                "role": role, "from": provider, "to": replacement,
+                "reason": failure, "policy_sha": task["policy_sha"],
+            }, pending=None)
+            return self.invoke_selected(task, role, replacement, path, context, deadline)
+
+    def invoke_selected(self, task: dict, role: str, provider: str, path: Path, context: dict,
+                        deadline: float) -> tuple[dict, dict]:
         spec = task["spec"]
         invocation = task["invocations"][role] + 1
         if invocation > self.store.invocation_limit(task, role):
             raise BudgetExhausted(f"{role} invocation budget exhausted")
-        request = request_for(role, task, path, min(spec["budget"]["provider_timeout"], deadline - time.time()), context)
-        provider = spec[role]
+        timeout = min(spec["budget"]["provider_timeout"], deadline - time.time())
+        if plan := spec.get("execution_budget"):
+            used = sum(e["data"].get("elapsed_seconds", 0) for e in self.store.history(task["id"])
+                       if e["kind"] == "provider_result")
+            timeout = min(timeout, plan["provider_seconds"] - used)
+            if timeout <= 0:
+                raise BudgetExhausted("provider execution time exhausted")
+        request = request_for(role, task, path, timeout, context)
         factory = self.factories.get(provider)
+        if factory is None:
+            check_provider_window()
         prompt = request.prompt if factory else provider_prompt(provider, role, request)
         binding = {
             "task_id": task["id"], "invocation_id": uuid4().hex,
@@ -254,7 +358,35 @@ class Supervisor:
                               analysis.get("failure_detail"))
         return task, value
 
+    def usage(self, task_id: str) -> dict:
+        task = self.store.get(task_id)
+        events = self.store.history(task_id)
+        return {
+            "active_seconds": self.store.active_usage(task_id),
+            "wall_seconds": max(0, time.time() - (task["started_at"] or time.time())),
+            "provider_seconds": sum(e["data"].get("elapsed_seconds", 0) for e in events if e["kind"] == "provider_result"),
+            "wait_seconds": wait_usage(events, time.time()), "invocations": task["invocations"],
+            "fallbacks": sum(e["kind"] == "provider_fallback" for e in events),
+            "retry_count": sum(e["kind"] == "transition" and e["data"].get("reason") ==
+                               "completed reviewer response rejected; retry within budget" for e in events),
+            "paid_cents": 0, "limits": task["spec"].get("execution_budget"),
+        }
+
     def run(self, task_id: str, *, resume=False) -> dict:
+        task = self.store.get(task_id)
+        plan = task["spec"].get("execution_budget")
+        if not plan or task["state"] in {State.ACCEPTED, State.REJECTED, State.FAILED, State.CANCELLED}:
+            return self._run(task_id, resume=resume)
+        if resume:
+            self.store.clear_pause(task_id)
+        self.meter = Meter(self.store, task_id, plan["active_seconds"])
+        try:
+            return self._run(task_id, resume=resume)
+        finally:
+            self.meter.close()
+            self.meter = None
+
+    def _run(self, task_id: str, *, resume=False) -> dict:
         task = self.status(task_id)
         state = State(task["state"])
         retry_review = resume and state == State.BLOCKED and self.can_retry_review(task)
@@ -272,6 +404,9 @@ class Supervisor:
             return task
         if state != State.CREATED and not resume:
             raise ValueError("use resume for an already started task")
+        if retry_review and task["spec"].get("execution_budget"):
+            if self.usage(task_id)["retry_count"] >= task["spec"]["execution_budget"]["retry_count"]:
+                return task
         if recoverable:
             reason = "operator requested blocked-task recovery"
             if retry_review:
@@ -295,6 +430,15 @@ class Supervisor:
             if State(task["state"]) == State.INTERRUPTED:
                 task = self.store.transition(task, State(task["resume_state"]), "resume after checkpoint verification",
                                              stop_reason=None)
+            if task["started_at"] is not None and time.time() >= self.store.effective_deadline(task):
+                raise BudgetExhausted("task wall time exhausted")
+            if plan := task["spec"].get("execution_budget"):
+                waited = wait_usage(self.store.history(task_id), time.time())
+                if any(waited[name] >= plan[key] for name, key in (
+                    ("human", "human_wait_seconds"), ("resource", "resource_wait_seconds"),
+                    ("availability", "availability_wait_seconds"),
+                )):
+                    raise BudgetExhausted("task waiting budget exhausted")
             if State(task["state"]) == State.PREFLIGHT:
                 preflight = self.preflight(task)
                 task = self.store.save(task, "preflight", preflight)
@@ -328,18 +472,18 @@ class Supervisor:
                 if assert_worktree(developer, repo) != (task["candidate"] or baseline) or not clean(developer):
                     raise PolicyViolation("developer worktree differs from the last checkpoint")
             return self.execute(task, folder, repo, developer, runner, deadline)
-        except (Cancelled, KeyboardInterrupt, PolicyViolation, ResourceBlocked, SandboxUnavailable,
+        except (Cancelled, KeyboardInterrupt, Paused, ActiveBudgetExhausted, PolicyViolation, ResourceBlocked, SandboxUnavailable,
                 EvidenceLimit, BudgetExhausted, RoleFailure, OSError, ValueError, sqlite3.Error,
                 subprocess.SubprocessError) as error:
             task = self.store.get(task_id)
             state = State(task["state"])
             if isinstance(error, Cancelled):
                 target, reason = State.CANCELLED, str(error)
-            elif isinstance(error, KeyboardInterrupt):
-                target, reason = State.INTERRUPTED, "keyboard interrupt"
+            elif isinstance(error, (KeyboardInterrupt, Paused)):
+                target, reason = State.INTERRUPTED, "keyboard interrupt" if isinstance(error, KeyboardInterrupt) else str(error)
             elif isinstance(error, ResourceBlocked):
                 target, reason = State.BLOCKED, "RESOURCE_BLOCKED: " + str(error)
-            elif isinstance(error, (PolicyViolation, SandboxUnavailable, EvidenceLimit, BudgetExhausted)):
+            elif isinstance(error, (PolicyViolation, SandboxUnavailable, EvidenceLimit, BudgetExhausted, ActiveBudgetExhausted)):
                 target, reason = State.BLOCKED, str(error)
             elif isinstance(error, RoleFailure):
                 target, reason = State.BLOCKED, f"provider result: {error.status.value}"
@@ -367,7 +511,7 @@ class Supervisor:
                 else:
                     if developer is None:
                         raise PolicyViolation("fixed candidate cannot invoke a developer")
-                    task = self.develop(task, developer, deadline)
+                    task = self.develop(task, developer, deadline, runner)
             elif state == State.DEVELOPED:
                 task = self.store.transition(task, State.VALIDATING, "candidate persisted")
             elif state == State.VALIDATING:
@@ -406,7 +550,7 @@ class Supervisor:
             raise PolicyViolation("development context exceeds size limit")
         return files
 
-    def develop(self, task: dict, path: Path, deadline: float) -> dict:
+    def develop(self, task: dict, path: Path, deadline: float, runner: Runner) -> dict:
         baseline = task["spec"]["baseline"]
         context = {"candidate": task["candidate"], "previous_acceptance": task.get("decision") or task.get("previous_decision")}
         if task["spec"]["developer"] not in self.factories:
@@ -425,6 +569,13 @@ class Supervisor:
             raise
         if not changes or not git(path, "diff", "--cached", "--name-only", "-z"):
             raise PolicyViolation("developer did not produce a new candidate")
+        if plan := task["spec"].get("developer_tools"):
+            self.settings.verify_volume(path)
+            outputs = run_plan(plan, path, runner, partial(self.guard, task["id"], deadline))
+            task = self.store.save(task, "developer_tools", {"results": outputs,
+                                                             "plan_sha": fingerprint(plan)})
+            if any(not result["passed"] and action["required"] for result, action in zip(outputs, plan)):
+                raise PolicyViolation("required developer tool failed; worktree retained")
         self.guard(task["id"], deadline)
         attempt = task["attempt"] + 1
         git(path, "commit", "-q", "--no-gpg-sign", "-m", f"Task {task['id']} candidate {attempt}")

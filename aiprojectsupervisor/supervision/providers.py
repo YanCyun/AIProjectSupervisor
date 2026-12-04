@@ -282,7 +282,7 @@ class ProviderRole:
             adapter = ProposalCopilot(executable, transport, empty, env)
         available = adapter.availability()
         if not available.compatible or available.version != ADAPTERS[self.provider]:
-            return Result(self.provider, Status.UNAVAILABLE, error="provider CLI version not verified for tool isolation")
+            return Result(self.provider, Status.UNAVAILABLE, error="UNSUPPORTED_CAPABILITY")
         if available.authenticated is False:
             return Result(self.provider, Status.AUTH_REQUIRED)
         prompt = provider_prompt(self.provider, self.role, request)

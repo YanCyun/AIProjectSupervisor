@@ -4,7 +4,10 @@ from pathlib import PurePosixPath
 from .tasks import fingerprint
 
 OPERATIONS = frozenset({"add", "modify", "delete", "rename"})
-PROVIDERS = frozenset({"mock", "codex", "copilot"})
+from .orchestration import FALLBACK_ELIGIBLE, REGISTRY
+from .budget import limits
+
+PROVIDERS = frozenset(REGISTRY)
 RESERVED = frozenset({".git", ".runtime", ".env", ".ssh", ".codex", ".copilot", ".netrc"})
 SECRET = re.compile(
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
@@ -71,10 +74,26 @@ def validate_spec(raw: dict) -> dict:
         raise ValueError("invalid filesystem operation")
     if not SHA.fullmatch(spec["baseline"]):
         raise ValueError("baseline must be a full lower-case commit SHA")
-    for role, name in (("developer", "codex"), ("reviewer", "copilot")):
+    for role, name in (("developer", "codex"), ("reviewer", "codex")):
         spec[role] = raw.get(role, name)
         if spec[role] not in PROVIDERS:
             raise ValueError(f"unsupported {role} provider")
+    routing = raw.get("routing", {})
+    if not isinstance(routing, dict) or set(routing) - {"developer", "reviewer"}:
+        raise ValueError("invalid routing policy")
+    spec["routing"] = {}
+    for role in ("developer", "reviewer"):
+        plan = {"providers": [spec[role]], "fallback_on": [], "required": [], "max_fallback": 0,
+                **routing.get(role, {})}
+        names = nonempty_strings(plan["providers"], "authorized providers")
+        if (names[0] != spec[role] or len(names) != len(set(names)) or len(names) > 2
+                or set(names) - PROVIDERS or type(plan["max_fallback"]) is not int
+                or not 0 <= plan["max_fallback"] <= 1 or set(plan["fallback_on"]) - FALLBACK_ELIGIBLE):
+            raise ValueError("invalid bounded routing authorization")
+        if raw.get("fixed_candidate") and (len(names) != 1 or plan["max_fallback"]):
+            raise ValueError("fixed candidate trial cannot fallback")
+        spec["routing"][role] = plan
+    spec["execution_budget"] = limits(raw.get("execution_budget", {}))
     budget = raw.get("budget", {})
     if set(budget) - BUDGET.keys():
         raise ValueError("unsupported budget field")
@@ -96,6 +115,11 @@ def validate_spec(raw: dict) -> dict:
     spec["allow_medium"] = raw.get("allow_medium", False)
     if type(spec["allow_medium"]) is not bool:
         raise ValueError("allow_medium must be Boolean")
+    if "developer_tools" in raw:
+        from .tools import tool_plan
+        if spec.get("fixed_candidate"):
+            raise ValueError("fixed candidate review cannot execute developer tools")
+        spec["developer_tools"] = tool_plan(raw["developer_tools"])
     spec["tests"] = [test_spec(entry) for entry in raw["tests"]]
     if not any(t["required"] for t in spec["tests"]):
         raise ValueError("at least one required test is needed")

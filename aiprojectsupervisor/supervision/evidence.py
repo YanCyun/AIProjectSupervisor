@@ -38,10 +38,15 @@ def from_raw(provider: str, wire: str, raw: ProcessResult) -> tuple[Result, str 
         status = raw.status
         if status in {Status.FAILED, Status.SUCCEEDED}:
             status = failure_status(raw.stdout + b"\n" + raw.stderr)
+        diagnostics = raw.stderr + b"\n" + raw.stdout
         detail = {
             Status.OUTPUT_LIMIT: Failure.OUTPUT_TRUNCATED,
             Status.TIMED_OUT: Failure.INCOMPLETE_STREAM,
         }.get(status, Failure.TRANSPORT_ERROR)
+        if status == Status.AUTH_REQUIRED and re.search(rb"token.{0,30}expir|credential.{0,30}expir", diagnostics, re.I):
+            detail = "AUTH_EXPIRED"
+        if status == Status.LIMIT_REACHED:
+            detail = "QUOTA_EXHAUSTED" if re.search(rb"quota|usage limit|insufficient credits", diagnostics, re.I) else "RATE_LIMITED"
         return Result(provider, status, raw.elapsed, raw.code, error=detail), None
     try:
         message = decode(wire, raw.stdout)
@@ -173,10 +178,18 @@ class Vault:
             or raw.get("policy_sha") != task["policy_sha"]
             or raw.get("baseline") != task["spec"]["baseline"]
             or raw.get("role") not in {"developer", "reviewer"}
-            or raw.get("provider") != task["spec"][raw["role"]]
+            or raw.get("provider") not in task["spec"].get("routing", {}).get(raw["role"], {}).get(
+                "providers", [task["spec"][raw["role"]]])
             or not raw.get("prompt_sha")
             or raw.get("file") != name or not raw.get("output_complete") or raw.get("exit_code") != 0
             or raw.get("truncation_status") != "none_observed"
+        ):
+            raise ResponseError(Failure.EVIDENCE_INCOMPLETE)
+        if raw["provider"] != task["spec"][raw["role"]] and not any(
+            an["kind"] == "provider_fallback" and an["seq"] < invocation["seq"]
+            and an["data"].get("role") == raw["role"] and an["data"].get("to") == raw["provider"]
+            and an["data"].get("policy_sha") == task["policy_sha"] and an["digest"] == fingerprint(an["data"])
+            for an in self.store.history(task["id"])
         ):
             raise ResponseError(Failure.EVIDENCE_INCOMPLETE)
         if raw["role"] == "reviewer" and (not raw.get("candidate") or raw["candidate"] != task["candidate"]):

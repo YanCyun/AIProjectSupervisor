@@ -114,16 +114,22 @@ class Quota:
     cooldown_until: float | None = None
     reserved: int = 0
 
+    def fresh(self, now: float) -> bool:
+        return bool(
+            self.confidence == "VERIFIED" and self.observed_at is not None
+            and 0 <= now - self.observed_at <= self.freshness
+            and (self.reset_at is None or now < self.reset_at)
+        )
+
     def failure(self, now: float) -> FailureKind | None:
         if self.cooldown_until is not None and now < self.cooldown_until:
             return FailureKind.RATE_LIMITED
-        fresh = (self.confidence == "VERIFIED" and self.observed_at is not None
-                 and 0 <= now - self.observed_at <= self.freshness)
-        if self.reset_at is not None and now >= self.reset_at:
-            fresh = False  # reset is a reason to remeasure, not evidence of availability
-        if fresh and self.remaining is not None and self.remaining <= self.reserved:
+        if self.fresh(now) and self.remaining is not None and self.remaining <= self.reserved:
             return FailureKind.QUOTA_EXHAUSTED
         return None
+
+    def summary(self, now: float) -> dict:
+        return {**asdict(self), "effective_confidence": "VERIFIED" if self.fresh(now) else "UNKNOWN"}
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,10 @@ class Availability:
 
 
 def classify(status: Status, detail: str | None = None) -> FailureKind:
+    if detail == "SEMANTIC_VALIDATION_FAILED":
+        return FailureKind.SECURITY_VIOLATION
+    if detail == "EVIDENCE_INCOMPLETE":
+        return FailureKind.UNKNOWN
     if detail in {failure.value for failure in FailureKind}:
         return FailureKind(detail)
     return {
@@ -189,7 +199,7 @@ def route(role: str, policy: dict, observations: dict[str, Availability], *,
         "reason": "first authorized capable provider" if selected else "no authorized capable provider",
         "rejected": rejects, "required": required, "policy_sha": fingerprint(policy),
         "capability_evidence": {key: asdict(selected.capabilities[key]) for key in required} if selected else {},
-        "effective_quota": asdict(observations[selected.provider_id].quota) if selected else None,
+        "effective_quota": observations[selected.provider_id].quota.summary(now) if selected else None,
     }
 
 

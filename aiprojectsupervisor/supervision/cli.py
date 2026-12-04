@@ -1,12 +1,16 @@
 import json
+import time
 from pathlib import Path
 
 from ..settings import Settings
 from .engine import Supervisor
+from .credentials import observe
+from .orchestration import REGISTRY, Quota
+from dataclasses import asdict
 from .providers import login_role
 from .responses import ResponseError
 
-ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
+ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "pause", "usage", "cleanup", "report")
 EXCLUSIVE = frozenset({"run", "resume", "cleanup", "extend-deadline", "extend-reviewer-budget", "reprocess", "compatibility-create"})
 
 
@@ -14,6 +18,22 @@ def arguments(commands) -> None:
     task = commands.add_parser("task", help="manage V0.2 supervised tasks")
     task.add_argument("--json", action="store_true", help="emit compact JSON")
     actions = task.add_subparsers(dest="action", required=True)
+    actions.add_parser("capabilities")
+    credential = actions.add_parser("credential-status")
+    credential.add_argument("role", choices=["developer", "reviewer"])
+    credential.add_argument("provider", choices=["codex", "copilot"])
+    quota = actions.add_parser("quota-status")
+    quota.add_argument("provider", choices=list(REGISTRY))
+    quota_in = actions.add_parser("quota-observe")
+    quota_in.add_argument("provider", choices=["codex", "copilot"])
+    quota_in.add_argument("--source", required=True, choices=["official-cli", "official-api"])
+    quota_in.add_argument("--remaining", type=int, required=True)
+    quota_in.add_argument("--used", type=int, required=True)
+    quota_in.add_argument("--freshness", type=int, default=300)
+    quota_in.add_argument("--reset-at", type=int)
+    quota_in.add_argument("--cooldown-until", type=int)
+    quota_in.add_argument("--reserved", type=int, default=0)
+    quota_in.add_argument("--authorize", action="store_true")
     login = actions.add_parser("login-role")
     login.add_argument("role", choices=["developer", "reviewer"])
     login.add_argument("provider", choices=["codex", "copilot"])
@@ -45,6 +65,22 @@ def selection(supervisor: Supervisor, args):
             spec = json.loads(stream.read(161 * 1024))
         return supervisor.create(spec)
 
+    if args.action == "capabilities":
+        return {key: asdict(value) for key, value in REGISTRY.items()}
+    if args.action == "credential-status":
+        status = observe(supervisor.settings, args.provider, args.role)
+        status["last_recorded_inference"] = supervisor.store.last_verified_inference(args.provider, args.role)
+        return status
+    if args.action == "quota-status":
+        return asdict(supervisor.store.provider_quota(args.provider))
+    if args.action == "quota-observe":
+        if not args.authorize or min(args.used, args.remaining, args.reserved) < 0 or not 1 <= args.freshness <= 3600:
+            raise ValueError("quota observation requires explicit authorization and bounded valid measurements")
+        observation = Quota(source=args.source, used=args.used, remaining=args.remaining,
+                            reset_at=args.reset_at, observed_at=time.time(), freshness=args.freshness,
+                            confidence="VERIFIED", cooldown_until=args.cooldown_until, reserved=args.reserved)
+        supervisor.store.record_quota(args.provider, observation)
+        return asdict(observation)
     task_id = args.task_id
     if args.action == "compatibility-create":
         return supervisor.create_compatibility(task_id, args.candidate)
@@ -62,6 +98,10 @@ def selection(supervisor: Supervisor, args):
         task = supervisor.store.get(task_id)
         supervisor.validate(task)
         return supervisor.vault(task_id).reprocess(task, args.invocation_id)
+    if args.action == "pause":
+        return supervisor.store.pause(task_id)
+    if args.action == "usage":
+        return supervisor.usage(task_id)
     if args.action == "cancel":
         return supervisor.store.request_cancel(task_id)
     if args.action in {"run", "resume"}:

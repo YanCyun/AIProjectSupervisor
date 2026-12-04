@@ -76,6 +76,13 @@ class Store:
                     id TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL,
                     cancel_requested INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS active_intervals (
+                    id TEXT PRIMARY KEY, task TEXT NOT NULL, seconds REAL NOT NULL, closed INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pause_requests (task TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS quota_observations (
+                    seq INTEGER PRIMARY KEY, provider TEXT NOT NULL, data TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS events (
                     task TEXT NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL,
                     kind TEXT NOT NULL, timestamp REAL NOT NULL,
@@ -95,6 +102,52 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    def active_usage(self, task_id: str) -> float:
+        with self.connect() as db:
+            return db.execute("SELECT COALESCE(SUM(seconds),0) FROM active_intervals WHERE task=?",
+                              (task_id,)).fetchone()[0]
+
+    def pause(self, task_id: str) -> dict:
+        task = self.get(task_id)
+        if task["state"] not in ACTIVE:
+            raise ValueError("only a running task can be paused")
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO pause_requests VALUES(?)", (task_id,))
+        return {"task_id": task_id, "pause_requested": True}
+
+    def paused(self, task_id: str) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM pause_requests WHERE task=?", (task_id,)).fetchone() is not None
+
+    def clear_pause(self, task_id: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM pause_requests WHERE task=?", (task_id,))
+
+    def last_verified_inference(self, provider: str, role: str) -> dict | None:
+        with self.connect() as db:
+            rows = db.execute("SELECT data,timestamp,digest FROM events WHERE kind='raw_response' ORDER BY timestamp DESC").fetchall()
+        for row in rows:
+            data = json.loads(row["data"])
+            if (data.get("provider") == provider and data.get("role") == role
+                    and data.get("cli_version_verified") is True and data.get("output_complete") is True
+                    and data.get("exit_code") == 0 and data.get("raw_sha") and row["digest"] == fingerprint(data)):
+                return {"state": "AUTHENTICATED", "observed_at": row["timestamp"],
+                        "source": "historical successful inference", "invocation_id": data["invocation_id"]}
+        return None
+
+    def provider_quota(self, provider: str):
+        from .orchestration import Quota
+        with self.connect() as db:
+            row = db.execute("SELECT data FROM quota_observations WHERE provider=? ORDER BY seq DESC LIMIT 1",
+                             (provider,)).fetchone()
+        return Quota(**json.loads(row["data"])) if row else Quota()
+
+    def record_quota(self, provider: str, observation) -> None:
+        from dataclasses import asdict
+        with self.connect() as db:
+            db.execute("INSERT INTO quota_observations(provider,data) VALUES(?,?)",
+                       (provider, canonical(asdict(observation))))
 
     def create(self, spec: dict, snapshot: dict) -> dict:
         now = time.time()
