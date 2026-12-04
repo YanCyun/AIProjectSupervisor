@@ -67,6 +67,7 @@ class Broker:
         self.guard()
         check_provider_window()
         self.baseline = self.snapshot()
+        self.expected_workspace = self.baseline
         self.results = {}
         self.sequence = 0
         self.ready = 0
@@ -130,6 +131,9 @@ class Broker:
         start = time.time()
         self.verify()
         before = self.snapshot()
+        if before != self.expected_workspace:
+            self.failed = True
+            raise PolicyViolation("workspace changed outside this broker session")
         self.record({"phase": "started", "request_id": request_id, "result_id": identifier,
                      "tool": name if name in ARGUMENTS else "unknown", "start": start,
                      "arguments_sha": fingerprint(args)})
@@ -155,6 +159,7 @@ class Broker:
                      "end": time.time(), "execution": metadata,
                      "changes": {key: after.get(key) for key in before.keys() | after.keys()
                                  if before.get(key) != after.get(key)}})
+        self.expected_workspace = after
         self.results[identifier] = data
         return {"result_id": identifier, "data": data}
 
@@ -209,7 +214,13 @@ class Broker:
                 pending.write(text.encode())
                 pending.flush()
                 os.fchmod(pending.fileno(), target.stat().st_mode & 0o777)
+                os.fsync(pending.fileno())
                 os.replace(temp, target)
+                directory = os.open(target.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
             finally:
                 temp.unlink(missing_ok=True)
         return {"path": path, "sha": fingerprint(text)}

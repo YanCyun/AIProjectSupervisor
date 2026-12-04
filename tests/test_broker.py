@@ -2,6 +2,8 @@ import io
 import json
 import os
 import socket
+import signal
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 from aiprojectsupervisor.settings import Settings
 from aiprojectsupervisor.supervision.broker import Broker, PolicyViolation, serve
+from aiprojectsupervisor.supervision.broker_ipc import reconcile_journal
 from aiprojectsupervisor.supervision.tasks import fingerprint
 from aiprojectsupervisor.supervision.tools import cmake_distribution
 
@@ -68,6 +71,94 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(all(fingerprint(item["record"]) == item["sha256"] for item in records))
         self.assertTrue(all(item["record"]["binding"]["invocation"] == "fixture-invocation" for item in records))
         self.assertNotIn("overwrite", self.evidence.read_text())
+
+    def test_unexpected_workspace_change_and_invalid_patch_fail_closed(self):
+        target = self.workspace / "a.cpp"
+        target.write_text("unchanged")
+        session = self.broker()
+        with self.assertRaises(PolicyViolation):
+            session.call(1, "workspace_apply_patch", {"path": "a.cpp", "old": "wrong", "new": "changed"})
+        self.assertEqual(target.read_text(), "unchanged")
+        target.write_text("out-of-band")
+        with self.assertRaisesRegex(PolicyViolation, "outside this broker"):
+            session.call(2, "workspace_write", {"path": "a.cpp", "text": "should not overwrite"})
+        self.assertEqual(target.read_text(), "out-of-band")
+        self.assertTrue(session.failed)
+
+    def test_crash_after_authorization_and_during_atomic_update(self):
+        for phase in ("before_replace", "after_replace", "after_evidence"):
+            with self.subTest(phase=phase):
+                root = self.root / phase
+                root.mkdir(mode=0o700)
+                workspace = root / "candidate"
+                workspace.mkdir(mode=0o700)
+                first, second = workspace / "a.cpp", workspace / "a.hpp"
+                first.write_text("first baseline")
+                second.write_text("second baseline")
+                evidence = root / "evidence" / "tools.jsonl"
+                session = Broker(settings=CONFIG, task_id="crash", invocation_id=phase,
+                                 policy_sha=fingerprint(self.policy), policy=self.policy, workspace=workspace,
+                                 scratch=root / "scratch", evidence=evidence, guard=CONFIG.verify_execution_storage)
+                original = os.replace
+
+                def interrupted_replace(source, target):
+                    if Path(target) == second and phase == "before_replace":
+                        os.kill(os.getpid(), signal.SIGKILL)
+                    original(source, target)
+                    if Path(target) == second and phase == "after_replace":
+                        os.kill(os.getpid(), signal.SIGKILL)
+
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        with patch("aiprojectsupervisor.supervision.broker.os.replace", interrupted_replace):
+                            session.call(1, "workspace_write", {"path": "a.cpp", "text": "first update"})
+                            session.call(2, "workspace_apply_patch",
+                                         {"path": "a.hpp", "old": "baseline", "new": "update"})
+                            os.kill(os.getpid(), signal.SIGKILL)
+                    finally:
+                        os._exit(99)
+                _, status = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), -signal.SIGKILL)
+                self.assertEqual(first.read_text(), "first update")
+                self.assertEqual(second.read_text(), "second baseline" if phase == "before_replace" else "second update")
+                self.assertEqual(reconcile_journal(evidence, session.binding), "INTERRUPTED")
+                records = [json.loads(line)["record"] for line in evidence.read_text().splitlines()]
+                self.assertTrue(any(r.get("result_id") == "2" and r["phase"] == "started" for r in records))
+                self.assertEqual(any(r.get("result_id") == "2" and r["phase"] == "finished" for r in records),
+                                 phase == "after_evidence")
+                with self.assertRaises(FileExistsError):
+                    Broker(settings=CONFIG, task_id="crash", invocation_id=phase,
+                           policy_sha=fingerprint(self.policy), policy=self.policy, workspace=workspace,
+                           scratch=root / "scratch", evidence=evidence, guard=CONFIG.verify_execution_storage)
+
+    def test_process_loss_during_worker_execution_leaves_incomplete_evidence(self):
+        if cmake_distribution(CONFIG.runtime) is None:
+            self.skipTest("CMake unavailable")
+        (self.workspace / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(hold NONE)\n"
+            "execute_process(COMMAND /usr/bin/python3 /workspace/hold.py)\n")
+        (self.workspace / "hold.py").write_text(
+            "from pathlib import Path\nimport time\n"
+            "Path('/tmp/worker-started').touch()\ntime.sleep(3)\nPath('/tmp/worker-survived').touch()\n")
+        session = self.broker()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                session.call(1, "cmake_configure", {})
+            finally:
+                os._exit(99)
+        try:
+            end = time.monotonic() + 4
+            while not (session.scratch / "worker-started").exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertTrue((session.scratch / "worker-started").exists())
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        time.sleep(3.1)
+        self.assertFalse((session.scratch / "worker-survived").exists())
+        self.assertEqual(reconcile_journal(session.evidence, session.binding), "INTERRUPTED")
 
     def test_links_and_git_metadata_are_denied(self):
         outside = self.root / "external"
