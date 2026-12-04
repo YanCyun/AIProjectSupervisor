@@ -1,0 +1,340 @@
+import shutil
+import sqlite3
+import subprocess
+import time
+from functools import partial
+from pathlib import Path
+from typing import Callable
+
+from ..agent import Result
+from ..process import Runner
+from ..settings import ResourceBlocked, Settings
+from .policy import PolicyViolation, content_check, policy_snapshot, validate_spec
+from .roles import FixtureRole, Role, RoleFailure, developer_response, request_for, review_response
+from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
+from .tasks import ACTIVE, EvidenceLimit, State, Store, canonical, fingerprint
+from .worktrees import (
+    assert_worktree, check_diff, clean, developer_tree, documents, edits_apply, git,
+    repo_identity, repo_prepare, review_diff, reviewer_tree, worktree_in_use,
+)
+
+
+class BudgetExhausted(ValueError):
+    """The task has no remaining authorized execution budget."""
+
+
+class Cancelled(ValueError):
+    """Operator requested cancellation."""
+
+
+RoleFactory = Callable[[dict, str, int], Role]
+
+
+class Supervisor:
+    def __init__(self, settings: Settings, factories: dict[str, RoleFactory] | None = None):
+        self.settings = settings
+        self.global_policy = Path.home() / ".codex/AGENTS.md"
+        self.settings.verify_volume(settings.root)
+        settings.private_directory(settings.runtime)
+        self.base = settings.private_directory(settings.runtime / "tasks")
+        self.store = Store(self.base / "tasks.sqlite3")
+        self.factories = {"mock": self.fixture, **(factories or {})}
+
+    @staticmethod
+    def fixture(task: dict, role: str, attempt: int) -> Role:
+        return FixtureRole(task["spec"].get("fixtures", {}).get(role, []), attempt)
+
+    def source(self, spec: dict) -> Path:
+        return self.settings.workspace(Path(spec["repository"]))
+
+    def snapshot(self, spec: dict) -> dict:
+        src = self.source(spec)
+        return policy_snapshot(spec, documents(src, spec["baseline"], self.global_policy))
+
+    def create(self, raw: dict) -> dict:
+        self.settings.verify_storage()
+        spec = validate_spec(raw)
+        source = self.source(spec)
+        spec["repository"] = str(source)
+        spec["repository_identity"] = repo_identity(source, spec["baseline"])
+        snapshot = self.snapshot(spec)
+        data = canonical(snapshot)
+        if len(data) > 160 * 1024 or len(data) > spec["budget"]["evidence_bytes"]:
+            raise PolicyViolation("task policy exceeds the snapshot budget")
+        content_check(data)
+        return self.store.create(spec, snapshot)
+
+    def validate(self, task: dict) -> Path:
+        spec = task["spec"]
+        source = self.source(spec)
+        if repo_identity(source, spec["baseline"]) != spec["repository_identity"]:
+            raise PolicyViolation("source repository identity changed")
+        if fingerprint(self.snapshot(spec)) != task["policy_sha"] or fingerprint(task["snapshot"]) != task["policy_sha"]:
+            raise PolicyViolation("task policy fingerprint changed")
+        return source
+
+    def status(self, task_id: str) -> dict:
+        task = self.store.get(task_id)
+        if State(task["state"]) == State.ACCEPTED:
+            try:
+                self.validate(task)
+                repo = self.base / task["id"] / "repository"
+                decision = task["decision"]
+                _, diff_sha = review_diff(repo, task["spec"]["baseline"], task["candidate"])
+                if (
+                    git(repo, "rev-parse", "refs/heads/task-candidate").decode().strip() != task["candidate"]
+                    or decision["rules"]["diff_sha"] != diff_sha
+                    or decision["candidate"] != task["candidate"]
+                    or decision["policy_sha"] != task["policy_sha"]
+                    or decision["verdict"] != "ACCEPT"
+                ):
+                    raise PolicyViolation("candidate or acceptance evidence changed")
+                if not any(
+                    e["kind"] == "acceptance" and e["digest"] == fingerprint(decision)
+                    and e["data"] == decision for e in self.store.history(task_id)
+                ):
+                    raise PolicyViolation("acceptance event does not match stored decision")
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+                return self.store.transition(task, State.BLOCKED, str(error), acceptance_invalid=True)
+        return task
+
+    def guard(self, task_id: str, deadline: float) -> None:
+        self.settings.verify_execution_storage()
+        self.settings.verify_volume(self.base / task_id)
+        if self.store.get(task_id)["cancel_requested"]:
+            raise Cancelled("operator requested cancellation")
+        if time.time() >= deadline:
+            raise BudgetExhausted("task wall time exhausted")
+
+    @staticmethod
+    def snapshot_usage(settings: Settings) -> dict:
+        return {"root_free": shutil.disk_usage("/").free, "volume_free": shutil.disk_usage(settings.volume).free}
+
+    def unavailable(self, task: dict) -> list:
+        return sorted({task["spec"][role] for role in ("developer", "reviewer")
+                       if task["spec"][role] not in self.factories})
+
+    def preflight(self, task: dict) -> dict:
+        self.settings.verify_execution_storage()
+        source = self.validate(task)
+        sandbox = self.settings.private_directory(self.base / "preflight")
+        runner = Runner(sandbox, self.settings.output_limit, self.settings.verify_execution_storage)
+        sandbox_probe(source, sandbox, runner)
+        self.settings.verify_execution_storage()
+        return {"baseline": task["spec"]["baseline"], "policy_sha": task["policy_sha"],
+                "unsupported_providers": self.unavailable(task), "namespace": "bubblewrap",
+                **self.snapshot_usage(self.settings)}
+
+    def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, Result]:
+        spec = task["spec"]
+        invocation = task["invocations"][role] + 1
+        if invocation > spec["budget"][role]:
+            raise BudgetExhausted(f"{role} invocation budget exhausted")
+        request = request_for(role, task, path, min(spec["budget"]["provider_timeout"], deadline - time.time()), context)
+        provider = spec[role]
+        task = self.store.save(task, "invocation", {
+            "role": role, "number": invocation, "provider": provider,
+            "context_sha": fingerprint(request.prompt), "workspace": path.name,
+        }, pending=role, invocations={**task["invocations"], role: invocation})
+        self.guard(task["id"], deadline)
+        result = self.factories[provider](task, role, invocation).run(request)
+        self.guard(task["id"], deadline)
+        task = self.store.save(task, "provider_result", {
+            "role": role, "provider": provider, "status": result.status,
+            "exit_code": result.exit_code, "elapsed_seconds": result.elapsed_seconds,
+        })
+        return task, result
+
+    def run(self, task_id: str, *, resume=False) -> dict:
+        task = self.status(task_id)
+        state = State(task["state"])
+        if state not in ACTIVE | {State.CREATED, State.INTERRUPTED}:
+            return task
+        if state != State.CREATED and not resume:
+            raise ValueError("use resume for an already started task")
+        try:
+            if task["cancel_requested"]:
+                raise Cancelled("operator requested cancellation")
+            if state == State.CREATED:
+                task = self.store.transition(task, State.PREFLIGHT, "execution started", started_at=time.time())
+            elif state in ACTIVE:
+                task = self.store.transition(task, State.INTERRUPTED, "recovered an unfinished execution",
+                                             resume_state=state)
+            if task.get("pending"):
+                raise PolicyViolation("in-flight provider or candidate update needs manual reconciliation")
+            self.validate(task)
+            if State(task["state"]) == State.INTERRUPTED:
+                task = self.store.transition(task, State(task["resume_state"]), "resume after checkpoint verification")
+            if State(task["state"]) == State.PREFLIGHT:
+                preflight = self.preflight(task)
+                task = self.store.save(task, "preflight", preflight)
+                if preflight["unsupported_providers"]:
+                    raise SandboxUnavailable("UNSUPPORTED role provider boundary: " + ", ".join(preflight["unsupported_providers"]))
+            folder = self.settings.private_directory(self.base / task_id)
+            temporary = self.settings.private_directory(folder / "tmp")
+            baseline = task["spec"]["baseline"]
+            deadline = task["started_at"] + task["spec"]["budget"]["wall_seconds"]
+            watchdog = partial(self.guard, task_id, deadline)
+            runner = Runner(temporary, self.settings.output_limit, watchdog)
+            watchdog()
+            repo = repo_prepare(folder, self.source(task["spec"]), baseline)
+            developer = developer_tree(folder, repo, baseline)
+            if assert_worktree(developer, repo) != (task["candidate"] or baseline) or not clean(developer):
+                raise PolicyViolation("developer worktree differs from the last checkpoint")
+            return self.execute(task, folder, repo, developer, runner, deadline)
+        except (Cancelled, KeyboardInterrupt, PolicyViolation, ResourceBlocked, SandboxUnavailable,
+                EvidenceLimit, BudgetExhausted, RoleFailure, OSError, ValueError, sqlite3.Error,
+                subprocess.SubprocessError) as error:
+            task = self.store.get(task_id)
+            state = State(task["state"])
+            if isinstance(error, Cancelled):
+                target, reason = State.CANCELLED, str(error)
+            elif isinstance(error, KeyboardInterrupt):
+                target, reason = State.INTERRUPTED, "keyboard interrupt"
+            elif isinstance(error, ResourceBlocked):
+                target, reason = State.BLOCKED, "RESOURCE_BLOCKED: " + str(error)
+            elif isinstance(error, (PolicyViolation, SandboxUnavailable, EvidenceLimit, BudgetExhausted)):
+                target, reason = State.BLOCKED, str(error)
+            elif isinstance(error, RoleFailure):
+                target, reason = State.BLOCKED, f"provider result: {error.status.value}"
+            else:
+                target, reason = State.FAILED, type(error).__name__
+            return self.store.transition(task, target, reason, resume_state=state, stop_reason=reason)
+
+    def execute(self, task: dict, folder: Path, repo: Path, developer: Path, runner: Runner, deadline: float) -> dict:
+        spec = task["spec"]
+        baseline = spec["baseline"]
+        while State(task["state"]) in ACTIVE:
+            self.guard(task["id"], deadline)
+            state = State(task["state"])
+            if state == State.PREFLIGHT:
+                task = self.store.transition(task, State.DEVELOPING, "developer worktree created")
+            elif state in {State.DEVELOPING, State.FIXING}:
+                if task.get("candidate_ready"):
+                    task = self.store.transition(task, State.DEVELOPED, "recovered candidate checkpoint", candidate_ready=False)
+                else:
+                    task = self.develop(task, developer, deadline)
+            elif state == State.DEVELOPED:
+                task = self.store.transition(task, State.VALIDATING, "candidate persisted")
+            elif state == State.VALIDATING:
+                reviewer = reviewer_tree(folder, repo, task["candidate"], task["attempt"])
+                task = self.validate_candidate(task, reviewer, runner, deadline)
+            elif state == State.REVIEWING:
+                reviewer = reviewer_tree(folder, repo, task["candidate"], task["attempt"])
+                task = self.review(task, reviewer, repo, deadline)
+            elif state == State.CHANGES_REQUESTED:
+                if task["attempt"] - 1 >= spec["budget"]["fix_rounds"]:
+                    task = self.store.transition(task, State.REJECTED, "fix round budget exhausted")
+                else:
+                    task = self.store.transition(task, State.FIXING, "new candidate requested")
+        return task
+
+    def develop(self, task: dict, path: Path, deadline: float) -> dict:
+        baseline = task["spec"]["baseline"]
+        context = {"candidate": task["candidate"], "previous_acceptance": task.get("decision") or task.get("previous_decision")}
+        task, result = self.invoke(task, "developer", path, context, deadline)
+        response = developer_response(result, self.settings.output_limit)
+        if not clean(path):
+            raise PolicyViolation("developer wrote directly to its worktree")
+        try:
+            edits_apply(path, response["edits"], task["spec"])
+            if git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"):
+                raise PolicyViolation("unexpected ignored files in developer worktree")
+            git(path, "add", "-A", "--", ".")
+            changes = check_diff(path, baseline, task["spec"])
+        except PolicyViolation as error:
+            self.store.save(task, "rule_failure", {"passed": False, "reason": str(error)})
+            raise
+        if not changes or not git(path, "diff", "--cached", "--name-only", "-z"):
+            raise PolicyViolation("developer did not produce a new candidate")
+        self.guard(task["id"], deadline)
+        attempt = task["attempt"] + 1
+        git(path, "commit", "-q", "--no-gpg-sign", "-m", f"Task {task['id']} candidate {attempt}")
+        candidate = git(path, "rev-parse", "HEAD").decode().strip()
+        decision = task.get("decision")
+        task = self.store.save(task, "candidate", {
+            "attempt": attempt, "candidate": candidate, "changes": changes,
+            "claim": response["completion_claim"], "summary": response["implementation_summary"],
+            "developer_report": {k: v for k, v in response.items() if k != "edits"},
+        }, candidate=candidate, attempt=attempt, pending=None, rules=None, tests=None, decision=None,
+           previous_decision=decision, candidate_ready=True)
+        return self.store.transition(task, State.DEVELOPED, "supervisor recorded candidate", candidate_ready=False)
+
+    def validate_candidate(self, task: dict, reviewer: Path, runner: Runner, deadline: float) -> dict:
+        spec = task["spec"]
+        try:
+            changes = check_diff(reviewer, spec["baseline"], spec, task["candidate"])
+            _, diff_sha = review_diff(reviewer, spec["baseline"], task["candidate"])
+        except PolicyViolation as error:
+            self.store.save(task, "rule_failure", {"passed": False, "reason": str(error)})
+            raise
+        rules = {"passed": bool(changes), "changes": changes, "diff_sha": diff_sha}
+        tests = []
+        for definition in spec["tests"]:
+            self.guard(task["id"], deadline)
+            result = run_test(definition, reviewer, runner.temporary, runner, deadline - time.time())
+            tests.append(result)
+            task = self.store.save(task, "test_result", {**result, "test_sha": fingerprint(definition),
+                                                         "candidate": task["candidate"]})
+        task = self.store.save(task, "validation", {"rules": rules, "tests": tests,
+                                                   "candidate": task["candidate"]},
+                               rules=rules, tests=tests)
+        if not clean(reviewer):
+            raise PolicyViolation("tests left modifications in the reviewer worktree")
+        return self.store.transition(task, State.REVIEWING, "deterministic validation finished")
+
+    def review(self, task: dict, reviewer: Path, repo: Path, deadline: float) -> dict:
+        spec = task["spec"]
+        baseline = spec["baseline"]
+        if not task.get("rules") or not task.get("tests"):
+            raise PolicyViolation("review has no validation checkpoint")
+        diff, diff_sha = review_diff(reviewer, baseline, task["candidate"])
+        if diff_sha != task["rules"]["diff_sha"]:
+            raise PolicyViolation("review diff no longer matches validation evidence")
+        if task.get("decision") is None:
+            task, result = self.invoke(task, "reviewer", reviewer, {
+                "candidate": task["candidate"], "diff": diff, "test_evidence": task["tests"],
+                "hard_rules": task["rules"],
+            }, deadline)
+            review = review_response(result, self.settings.output_limit)
+            assert_worktree(reviewer, repo, task["candidate"])
+            if not clean(reviewer):
+                raise PolicyViolation("reviewer changed its worktree")
+            decision = gate(task, task["rules"], task["tests"], review)
+            decision["evidence_refs"] = [e["digest"] for e in self.store.history(task["id"])
+                                         if e["kind"] in {"candidate", "validation"} and e["data"].get("candidate") == task["candidate"]]
+            decision["accepted_at"] = time.time() if decision["verdict"] == "ACCEPT" else None
+            decision["resources"] = self.snapshot_usage(self.settings)
+            task = self.store.save(task, "acceptance", decision, decision=decision, pending=None)
+        self.validate(task)
+        self.guard(task["id"], deadline)
+        decision = task["decision"]
+        if decision["verdict"] == "ACCEPT":
+            return self.store.transition(task, State.ACCEPTED, "independent gate passed")
+        if decision["review"]["verdict"] in {"BLOCKED", "INCONCLUSIVE"} or spec["manual_rules"]:
+            return self.store.transition(task, State.BLOCKED, "review or manual confirmation unresolved")
+        return self.store.transition(task, State.CHANGES_REQUESTED, "independent gate requested fixes")
+
+    def cleanup(self, task_id: str) -> dict:
+        task = self.status(task_id)
+        if State(task["state"]) not in {State.ACCEPTED, State.REJECTED, State.CANCELLED}:
+            raise ValueError("cleanup requires a finished task")
+        folder = self.base / task_id
+        if not folder.exists():
+            return task
+        self.validate(task)
+        self.settings.verify_volume(folder)
+        repo = folder / "repository"
+        paths = []
+        for path in [folder / "developer", *(folder / f"review-{n}" for n in range(1, task["attempt"] + 1))]:
+            if not path.exists():
+                continue
+            self.settings.verify_volume(path)
+            assert_worktree(path, repo)
+            if not clean(path) or worktree_in_use(path):
+                raise PolicyViolation("worktree has active users or unsaved data")
+            paths.append(path)
+        task = self.store.save(task, "cleanup_started", {"worktrees": [p.name for p in paths]}, recovery=True)
+        for path in paths:
+            git(repo, "worktree", "remove", str(path))
+        return self.store.save(task, "cleanup", {"worktrees": [p.name for p in paths]}, recovery=True)
