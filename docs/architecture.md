@@ -19,3 +19,9 @@ Provider Adapter 轉換 CLI 參數及回應協定。共用程序執行器負責�
 本機執行一律使用 argv，stdin 檔案及快取設在 Volume。CLI 以鎖限制同時執行數，預設逾時 60 秒，stdout 和 stderr 共享 1 MiB 上限。結束時回收子程序組。刻意脫離程序組的程序不受這個回收機制涵蓋。工作區限定在 `.runtime/workspaces/`，V0.1 的 Provider 測試僅使用受控 Fixture。
 
 Provider 啟動時分別設定 Volume 上的 HOME、XDG cache/config/data/state、CLI 狀態和暫存。設定不轉送呼叫端的 API 或 GitHub 認證環境變數。執行目錄建立前驗證其父目錄，建立後查核實際掛載；相同 UUID 的巢狀掛載及執行目錄 symlink 均視為不合規。
+
+## V0.2 設計
+
+Task CLI → SQLite Task/Audit → Supervisor → Policy、Worktrees、Role Ports、Test Runner、Acceptance Gate。每輪證據綁定 Baseline、Candidate、Policy 及雜湊。Reviewer 使用獨立的 Candidate 工作樹和提示詞；Developer 的聲明及會話不會交給 Reviewer。接受決策只在 Supervisor 產生。
+
+Git 寫入限於 Volume 上的任務專用 Git repository，測試額外使用 OS sandbox。V0.1 的 CLI、Adapter 與資源門檻維持相容。
