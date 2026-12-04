@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from ..adapters import CodexAdapter, CopilotAdapter
@@ -57,30 +59,79 @@ def role_auth_file(settings: Settings, provider: str, role: str) -> Path:
     )
 
 
-def auth_reason(settings: Settings, provider: str, role: str) -> str | None:
+class CredentialState(StrEnum):
+    ABSENT = "CREDENTIAL_ABSENT"
+    METADATA_INVALID = "CREDENTIAL_METADATA_INVALID"
+    AUTHENTICATION_UNVERIFIED = "AUTHENTICATION_UNVERIFIED"
+
+
+@dataclass(frozen=True)
+class CredentialCheck:
+    state: CredentialState
+    reason: str | None = None
+
+
+# Match JSON strings before comments so URLs and delimiter-like token
+# characters inside quoted values remain exactly as written by the CLI.
+COPILOT_JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\r\n]*|/\*[\s\S]*?\*/')
+
+
+def unique_object(items: list[tuple]) -> dict:
+    obj = {}
+    for key, value in items:
+        if key in obj:
+            raise ValueError("duplicate config key")
+        obj[key] = value
+    return obj
+
+
+def read_config(data: bytes, provider: str) -> dict:
+    if provider == "copilot":
+        text = data.decode("utf-8")
+        data = COPILOT_JSON_TOKENS.sub(
+            lambda part: " " if part[0].startswith("/") else part[0], text
+        )
+    result = json.loads(data, object_pairs_hook=unique_object)
+    if not isinstance(result, dict):
+        raise ValueError("credential configuration must be an object")
+    return result
+
+
+def inspect_role_auth(settings: Settings, provider: str, role: str) -> CredentialCheck:
     auth = role_auth_file(settings, provider, role)
+    label = f"{role}/{provider}"
     try:
         info = auth.lstat()
     except FileNotFoundError:
-        return f"AUTH_REQUIRED: {role}/{provider} has no dedicated credential file"
+        return CredentialCheck(CredentialState.ABSENT, f"AUTH_REQUIRED: {label} has no dedicated credential file")
     settings.verify_volume(auth.parent)
     if (
         auth.resolve() != auth or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
         or info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 64 * 1024
         or auth.parent.stat().st_mode & 0o077
     ):
-        return f"AUTH_REQUIRED: {role}/{provider} credential storage is not private"
+        return CredentialCheck(CredentialState.METADATA_INVALID,
+                               f"AUTH_REQUIRED: {label} credential storage is not private")
     try:
-        data = json.loads(auth.read_bytes())
+        data = read_config(auth.read_bytes(), provider)
     except (OSError, ValueError):
-        return f"AUTH_REQUIRED: {role}/{provider} credential metadata is unreadable"
-    if not isinstance(data, dict):
-        return f"AUTH_REQUIRED: {role}/{provider} credential metadata is malformed"
+        return CredentialCheck(CredentialState.METADATA_INVALID,
+                               f"AUTH_REQUIRED: {label} credential metadata is unreadable")
     if provider == "codex" and (data.get("auth_mode") != "chatgpt" or data.get("OPENAI_API_KEY")):
-        return "AUTH_REQUIRED: Codex roles require ChatGPT login without API credentials"
-    if provider == "copilot" and any("provider" in key.lower() or "byok" in key.lower() for key in data):
-        return "AUTH_REQUIRED: Copilot role credential file must exclude provider overrides"
-    return None
+        return CredentialCheck(CredentialState.METADATA_INVALID,
+                               "AUTH_REQUIRED: Codex roles require ChatGPT login without API credentials")
+    if provider == "copilot":
+        if any("provider" in key.lower() or "byok" in key.lower() for key in data):
+            return CredentialCheck(CredentialState.METADATA_INVALID,
+                                   "AUTH_REQUIRED: Copilot role credential file must exclude provider overrides")
+        if not isinstance(data.get("loggedInUsers"), list) or not data["loggedInUsers"]:
+            return CredentialCheck(CredentialState.METADATA_INVALID,
+                                   f"AUTH_REQUIRED: {label} has no local Copilot account records")
+    return CredentialCheck(CredentialState.AUTHENTICATION_UNVERIFIED)
+
+
+def auth_reason(settings: Settings, provider: str, role: str) -> str | None:
+    return inspect_role_auth(settings, provider, role).reason
 
 
 @dataclass(frozen=True)
