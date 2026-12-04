@@ -223,6 +223,26 @@ class VolumeTests(unittest.TestCase):
         with db.connect() as con:
             self.assertEqual(con.execute("select count(*) from quota_observations").fetchone()[0], 2)
 
+    def test_native_agent_is_blocked_before_any_provider_invocation(self):
+        spec = {**self.spec(), "developer": "codex", "developer_mode": "NATIVE_AGENT"}
+        spec.pop("fixtures")
+        spec["budget"] = {"fix_rounds": 0, "developer": 1, "reviewer": 1}
+        for invalid in (
+            {**spec, "developer": "mock"},
+            {**spec, "developer_mode": "native"},
+            {**spec, "developer_tools": [{"argv": ["python3", "-V"]}]},
+            {**spec, "routing": {"developer": {"providers": ["codex", "copilot"], "max_fallback": 1}}},
+        ):
+            with self.assertRaises(ValueError):
+                self.supervisor.create(invalid)
+        task = self.supervisor.create(spec)
+        self.assertEqual(task["spec"]["developer_mode"], "NATIVE_AGENT")
+        with patch.object(self.supervisor, "invoke_selected", side_effect=AssertionError):
+            result = self.supervisor.run(task["id"])
+        self.assertEqual(result["state"], State.BLOCKED)
+        self.assertIn("SECURITY_BLOCKED", result["stop_reason"])
+        self.assertEqual(result["invocations"], {"developer": 0, "reviewer": 0})
+
     def test_synthetic_tool_boundary_and_cleanup(self):
         runner = Runner(self.tmp, 4096)
         marker = self.tmp / "host-secret"
