@@ -1,17 +1,20 @@
 """Private, single-connection lifecycle for a Supervisor-owned broker."""
 import os
+import fcntl
+import stat
 import socket
 import struct
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from .broker import serve
 from .policy import PolicyViolation
 
 
 @contextmanager
-def broker_endpoint(session, directory, seconds):
+def broker_endpoint(session, directory, seconds, *, require_mounted_peer=False):
     """Expose one socket inode to an isolated caller, then revoke it.
 
     The caller receives the socket as a mount, not the host directory. The
@@ -41,9 +44,16 @@ def broker_endpoint(session, directory, seconds):
         try:
             with listener.accept()[0] as peer:
                 connected.append(peer)
-                _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 if uid != os.getuid():
                     raise PolicyViolation("broker peer owner differs")
+                if require_mounted_peer:
+                    root = Path("/proc") / str(pid)
+                    mounted = (root / "root/broker.sock").stat()
+                    expected = endpoint.stat()
+                    if ((mounted.st_dev, mounted.st_ino) != (expected.st_dev, expected.st_ino)
+                            or (root / "ns/mnt").stat().st_ino == Path("/proc/self/ns/mnt").stat().st_ino):
+                        raise PolicyViolation("broker peer does not own the provider mount")
                 if cancelled.is_set():
                     return
                 peer.settimeout(max(0.001, deadline - time.monotonic()))
@@ -58,11 +68,11 @@ def broker_endpoint(session, directory, seconds):
             error.append(type(exc).__name__)
         finally:
             try:
-                session.record({"phase": "ipc_closed", "failed": bool(error), "calls": session.sequence})
+                session.record({"phase": "ipc_closed", "failed": bool(error) or session.failed, "calls": session.sequence})
             except OSError:
                 error.append("EVIDENCE_INCOMPLETE")
 
-    with socket.socket(socket.AF_UNIX) as server:
+    with endpoint_lease(directory), socket.socket(socket.AF_UNIX) as server:
         descriptor = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             server.bind(f"/proc/self/fd/{descriptor}/broker.sock")
@@ -99,6 +109,37 @@ def broker_endpoint(session, directory, seconds):
         finally:
             endpoint.unlink()
 
+
+
+@contextmanager
+def endpoint_lease(directory):
+    fd = os.open(directory / "lease", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise PolicyViolation("invalid broker lease")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def revoke_stale_endpoint(settings, directory):
+    """Revoke only a private socket managed by this lease protocol."""
+    directory = settings.private_directory(directory)
+    lease = directory / "lease"
+    endpoint = directory / "broker.sock"
+    if not lease.is_file() or directory.stat().st_mode & 0o077:
+        raise PolicyViolation("broker endpoint has no verifiable lease")
+    with endpoint_lease(directory):
+        try:
+            info = endpoint.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise PolicyViolation("refusing to revoke an unexpected endpoint")
+        endpoint.unlink()
+        return True
 
 def reconcile_journal(path, binding):
     """Report unknown operations after interruption. Never restore a session."""

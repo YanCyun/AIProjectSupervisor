@@ -11,9 +11,9 @@ from pathlib import Path
 
 from aiprojectsupervisor.process import Runner
 from aiprojectsupervisor.supervision.broker import ARGUMENTS, Broker
-from aiprojectsupervisor.supervision.broker_ipc import broker_endpoint, reconcile_journal
+from aiprojectsupervisor.supervision.broker_ipc import broker_endpoint, reconcile_journal, revoke_stale_endpoint
 from aiprojectsupervisor.supervision.policy import PolicyViolation
-from aiprojectsupervisor.supervision.sandbox import sandbox_argv
+from aiprojectsupervisor.supervision.broker_runtime import broker_provider_argv
 from aiprojectsupervisor.supervision.tasks import fingerprint
 from aiprojectsupervisor.supervision.tools import cmake_distribution
 from aiprojectsupervisor.supervision.worktrees import git
@@ -45,12 +45,15 @@ class CodexProtocolTests(unittest.TestCase):
                         policy_sha=fingerprint(policy), policy=policy, workspace=workspace,
                         scratch=root / "worker", evidence=root / "evidence" / "tools.jsonl",
                         guard=CONFIG.verify_execution_storage)
-        with broker_endpoint(broker, root / "ipc", 45) as (endpoint, errors):
-            argv = sandbox_argv(empty, mock, ".")
-            argv[-1:-1] = ["--ro-bind", str(endpoint), "/broker.sock",
-                            "--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
+        auth_dir = CONFIG.private_directory(root / "role")
+        auth = auth_dir / "auth.json"
+        auth.write_text('{"fixture":true}')
+        auth.chmod(0o600)
+        with broker_endpoint(broker, root / "ipc", 45, require_mounted_peer=True) as (endpoint, errors):
+            argv = broker_provider_argv(CONFIG, empty, mock, endpoint, inference_network=False, auth=auth)
+            argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
             result = Runner(temporary, 65536, CONFIG.verify_execution_storage).run(
-                [*argv, "/usr/bin/python3", "/fixture.py"], empty, {"PATH": "/usr/bin:/bin"}, 40)
+                [*argv, "/usr/bin/python3", "/fixture.py"], empty, {"PATH": "/usr/bin:/bin", "CHECK_FIXTURE_AUTH": "1"}, 40)
         self.assertFalse(errors)
         self.assertFalse(endpoint.exists())
         self.assertEqual(result.code, 0, (result.stdout, result.stderr))
@@ -96,10 +99,9 @@ class CodexProtocolTests(unittest.TestCase):
             temporary = CONFIG.private_directory(root / "runner")
             mock = CONFIG.private_directory(root / "mock")
             session = self.new_broker(root)
-            with broker_endpoint(session, root / "ipc", 45) as (endpoint, errors):
-                argv = sandbox_argv(empty, mock, ".")
-                argv[-1:-1] = ["--ro-bind", str(endpoint), "/broker.sock",
-                                "--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
+            with broker_endpoint(session, root / "ipc", 45, require_mounted_peer=True) as (endpoint, errors):
+                argv = broker_provider_argv(CONFIG, empty, mock, endpoint, inference_network=False)
+                argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
                 result = Runner(temporary, 65536, CONFIG.verify_execution_storage).run(
                     [*argv, "/usr/bin/python3", "/fixture.py", "builtins"], empty, {"PATH": "/usr/bin:/bin"}, 40)
             self.assertFalse(errors)
@@ -168,14 +170,30 @@ class CodexProtocolTests(unittest.TestCase):
                 while not endpoint.exists() and time.monotonic() < end:
                     time.sleep(0.02)
                 self.assertTrue(endpoint.is_socket())
+                with self.assertRaises(BlockingIOError):
+                    revoke_stale_endpoint(CONFIG, endpoint.parent)
             finally:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
             with self.assertRaises(ConnectionRefusedError), self.connect(endpoint):
                 self.fail("stale broker allowed a connection")
             self.assertEqual(reconcile_journal(session.evidence, session.binding), "INTERRUPTED")
+            self.assertTrue(revoke_stale_endpoint(CONFIG, endpoint.parent))
+            self.assertFalse(endpoint.exists())
             with self.assertRaises(FileExistsError):
                 self.new_broker(root)
+
+    def test_same_uid_host_peer_cannot_use_the_provider_mount_endpoint(self):
+        base = CONFIG.private_directory(CONFIG.runtime / "workspaces")
+        with tempfile.TemporaryDirectory(dir=base) as directory:
+            root = Path(directory)
+            session = self.new_broker(root)
+            with broker_endpoint(session, root / "ipc", 4, require_mounted_peer=True) as (endpoint, errors):
+                with self.connect(endpoint) as peer:
+                    self.assertEqual(peer.recv(4), b"")
+            self.assertTrue(errors)
+            self.assertEqual(session.sequence, 0)
+            self.assertEqual(reconcile_journal(session.evidence, session.binding), "INTERRUPTED")
 
     def test_ipc_expiration_and_no_reuse(self):
         base = CONFIG.private_directory(CONFIG.runtime / "workspaces")

@@ -2,8 +2,6 @@
 import http.server
 import json
 import os
-import selectors
-import socket
 import subprocess
 import sys
 import threading
@@ -39,29 +37,6 @@ BUILTIN_CALLS = [
 ]
 EXPECTED_EXIT = {2: 0, 3: 0, 4: 8, 5: 8, 8: 0, 9: 0}
 FINAL = {"fixture_passed": True}
-
-
-def bridge():
-    """Forward only this process's stdio to the single mounted broker inode."""
-    with socket.socket(socket.AF_UNIX) as peer, selectors.DefaultSelector() as selector:
-        peer.connect("/broker.sock")
-        selector.register(0, selectors.EVENT_READ)
-        selector.register(peer, selectors.EVENT_READ)
-        while events := selector.select():
-            for event, _ in events:
-                if event.fileobj == peer:
-                    data = peer.recv(8192)
-                    if not data:
-                        return
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
-                else:
-                    data = os.read(0, 8192)
-                    if not data:
-                        selector.unregister(0)
-                        peer.shutdown(socket.SHUT_WR)
-                    else:
-                        peer.sendall(data)
 
 
 def result_from(request, index, *, raw=False):
@@ -159,6 +134,11 @@ class Responses(http.server.BaseHTTPRequestHandler):
 
 
 def probe(*, builtins=False):
+    if os.environ.get("CHECK_FIXTURE_AUTH") == "1":
+        if json.loads(Path("/agent/vendor/auth.json").read_text()) != {"fixture": True}:
+            raise SystemExit("fixture credential mount differs")
+        if sorted(os.listdir("/agent/vendor")) != ["auth.json"]:
+            raise SystemExit("fixture unexpectedly sees another credential")
     if list(Path("/workspace").iterdir()) or {line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]} != {"lo"}:
         raise SystemExit("fixture unexpectedly sees candidate or non-loopback interfaces")
     with http.server.HTTPServer(("127.0.0.1", 0), Responses) as server:
@@ -182,7 +162,7 @@ request_max_retries = 0
 stream_max_retries = 0
 [mcp_servers.broker]
 command = "/usr/bin/python3"
-args = ["/fixture.py", "bridge"]
+args = ["/broker-bridge.py"]
 required = true
 default_tools_approval_mode = "approve"
 ''')
@@ -206,4 +186,4 @@ default_tools_approval_mode = "approve"
 
 
 if __name__ == "__main__":
-    bridge() if len(sys.argv) > 1 and sys.argv[1] == "bridge" else probe(builtins=sys.argv[1:] == ["builtins"])
+    probe(builtins=sys.argv[1:] == ["builtins"])
