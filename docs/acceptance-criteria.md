@@ -12,3 +12,16 @@
 - Codex CLI 0.173.0 的 `exec` 非互動旗標與既有 ChatGPT 登入已核對。當前帳號方案與即時額度未驗證。 [Codex CLI 指令](https://learn.chatgpt.com/docs/developer-commands?surface=cli#codex-exec)
 - Copilot CLI 1.0.120 已安裝在 Volume，版本及本版使用的非互動旗標已核對。隔離環境的登入、方案與實際模型回覆待驗證。 [GitHub Copilot CLI 程式化執行](https://docs.github.com/en/copilot/how-tos/copilot-cli/automate-copilot-cli/run-cli-programmatically)
 - 實機 Adapter smoke 已由資源防護攔下。當時根磁碟可用約 6.00 GiB，低於 6.125 GiB 的 Arena 啟動門檻。真實 Provider 驗收待完成。沒有建立正式 Release Tag。
+
+## 2026-12-04 Resource Isolation & Provider Acceptance
+
+| 項目 | 結果 |
+| --- | --- |
+| 容量稽核與回收 | 根磁碟一度只剩 6,443,745,280 B。識別出兩份未使用的 OpenAI Codex Linux npm tarball（0.172.0、0.173.0）。複製至 `.runtime/reclaimed-codex-npm/`，依 npm SHA-512 核對後才移除兩個來源 blob，合計 331,911,168 B。回收後根磁碟即時快照為 6,775,619,584 B。 |
+| 執行門檻 | Arena U11 門檻仍為 6.125 GiB，監督器加 128 MiB 餘裕。Provider 複驗後根磁碟剩 6,775,046,144 B，Volume 剩 48,087,179,264 B。 |
+| 離線回歸 | 18 項通過，包含新加的 HOME 與暫存路徑隔離、symlink 拒絕及同 UUID 巢狀掛載拒絕。測試牆鐘時間 2.22 秒、CPU 34%、峰值 RSS 約 25 MiB。獨立工作區 Mock CLI 也通過。 |
+| 真實 Codex | CLI 0.173.0。透過既有 ChatGPT Plus 方案驗證兩個使用窗口為 66% 與 30%，並用隔離的 Synthetic Repository 完成單一非互動請求。退出碼 0，5.834 秒，回覆精確符合測試字串。短期登入資訊測後清除。 [Codex App Server](https://learn.chatgpt.com/docs/app-server) |
+| 真實 Copilot | CLI 1.0.120。非互動式指令實測退出碼 1，stderr 為 `No authentication information found`。Adapter 修正後回傳 `auth_required`，沒有模型回覆或可驗證的方案額度。 |
+| 最終狀態 | V0.1 離線回歸與 Codex 實機通過，Copilot 待使用者完成隔離 CLI 登入後重驗。未建版本 Tag。 |
+
+全程使用獨立 Synthetic Repository。前後複核沒有測試子程序殘留。未修改 Arena、Stock、排程、服務、交易環境或安全門檻。

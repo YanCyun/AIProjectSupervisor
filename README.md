@@ -25,7 +25,7 @@ python3 -m unittest discover -s tests -v
 
 可將 `mock` 替換為 `codex` 或 `copilot`。以 `probe` 查看版本、CLI 旗標相容性及可取得的登入狀態。`authenticated: null` 表示未知。執行結果是 JSON，退出碼 0 表示成功、1 表示 Agent 未成功、2 表示設定或資源錯誤、130 表示操作中斷。
 
-Codex CLI 由 PATH 尋找，使用既有 CLI 登入，忽略使用者執行設定並以 ephemeral、read-only 模式啟動。Copilot CLI 以獨立的 `.runtime/copilot` 為 Provider 目錄，授權狀態需在該目錄的執行環境驗證。可在 Volume 上使用 Node.js 22+ 安裝已盤點的版本：
+Codex CLI 由 PATH 尋找，以 ephemeral、read-only 模式啟動。兩個 Provider 都有 Volume 上獨立的 HOME、XDG 目錄及狀態。Codex 由 `.runtime/codex/home/.codex` 讀取專用登入狀態。Copilot 使用 `.runtime/copilot`。如需登入，請在對應的隔離環境操作 Provider 官方 CLI。程式不會自動匯入互動開發環境的登入資訊。可在 Volume 上使用 Node.js 22+ 安裝已盤點的版本：
 
 ```bash
 mkdir -p .runtime/npm .runtime/tmp

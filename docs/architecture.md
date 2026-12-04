@@ -17,3 +17,5 @@ Provider Adapter 轉換 CLI 參數及回應協定。共用程序執行器負責�
 組裝新的 Agent 時提供相同介面，工作流程可以沿用。Codex Adapter 從 JSONL 取得完成回合與最終訊息。Copilot Adapter 將 CLI 文字回覆轉成統一結果，使用隔離設定、讀取工具白名單、沙箱及停用同步。Provider 授權與配額由各 CLI 管理。
 
 本機執行一律使用 argv，stdin 檔案及快取設在 Volume。CLI 以鎖限制同時執行數，預設逾時 60 秒，stdout 和 stderr 共享 1 MiB 上限。結束時回收子程序組。刻意脫離程序組的程序不受這個回收機制涵蓋。工作區限定在 `.runtime/workspaces/`，V0.1 的 Provider 測試僅使用受控 Fixture。
+
+Provider 啟動時分別設定 Volume 上的 HOME、XDG cache/config/data/state、CLI 狀態和暫存。設定不轉送呼叫端的 API 或 GitHub 認證環境變數。執行目錄建立前驗證其父目錄，建立後查核實際掛載；相同 UUID 的巢狀掛載及執行目錄 symlink 均視為不合規。
