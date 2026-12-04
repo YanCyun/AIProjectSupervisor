@@ -78,3 +78,7 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 [Task 生命週期](docs/task-lifecycle.md) · [Rule Engine](docs/rule-engine.md) · [Worktree 與隔離](docs/worktree-isolation.md) · [安全邊界](docs/security-model.md) · [V0.2 驗收](docs/v0.2-acceptance.md)
 
 原 Task 以既有 Candidate 完成最後一次 Copilot Reviewer 驗收。回傳 `APPROVE`、零項 Finding，Acceptance Gate 判定為 `ACCEPT`。 [Authentication](docs/authentication.md) · [V0.2 最終驗收](docs/v0.2-acceptance.md)
+
+## V0.3 開發與驗收
+
+新 Task 預設 Codex Developer 與獨立 Codex Reviewer。以 `task capabilities`、`task credential-status <role> <provider>`、`task quota-status <provider>` 和 `task usage <task-id>` 查看能力、登入、額度及執行帳本。額度只有可靠來源的數值可以進入路由，未知值仍受有限 Task 預算約束。V0.3 Release Tag 等待確認。 [V0.3 Release Readiness](docs/v0.3-readiness.md)

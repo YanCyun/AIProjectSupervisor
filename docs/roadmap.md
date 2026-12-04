@@ -23,3 +23,5 @@ V0.1 已發布。V0.2 工作流及離線驗收已完成，真實端對端待角�
 結構化輸出與 Evidence 強化已完成離線驗證。後續需在授權範圍內實驗 Copilot JSONL stdout 的版本相容性及模型輸出一致性，驗證 Codex 角色的原生 Schema 路徑，並另行規劃防竄改保管與審核後的 Gate 匯入機制。
 
 使用者不續訂 Copilot Pro 時，Codex Developer + 獨立 Codex Reviewer 是長期 P0 搭配。V0.2 完成角色目錄、唯讀隔離、原生 Schema 及 Evidence Binding 的離線準備。實機驗證須另行授權。
+
+V0.3 採 Codex-first。新任務預設 Codex Developer 和獨立 Codex Reviewer，Copilot 仍可由政策選擇，Claude 先保留實驗性 transport。 [V0.3 Release Readiness](v0.3-readiness.md)
