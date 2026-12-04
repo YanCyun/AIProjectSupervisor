@@ -8,7 +8,7 @@ from aiprojectsupervisor.supervision.engine import Supervisor
 from aiprojectsupervisor.supervision.policy import PolicyViolation, allow_path, validate_spec
 from aiprojectsupervisor.supervision.roles import FixtureRole
 from aiprojectsupervisor.supervision.sandbox import gate
-from aiprojectsupervisor.supervision.providers import ProposalCodex, ProposalCopilot, auth_reason
+from aiprojectsupervisor.supervision.providers import ProposalCodex, ProposalCopilot, auth_reason, login_role
 from aiprojectsupervisor.supervision.tasks import Cancelled, State, fingerprint
 from aiprojectsupervisor.supervision.worktrees import check_diff, git
 
@@ -274,6 +274,19 @@ class V02Tests(unittest.TestCase):
         self.assertIn("AUTH_REQUIRED: developer/codex", out["stop_reason"])
         self.assertIn("AUTH_REQUIRED: reviewer/copilot", out["stop_reason"])
         self.assertEqual(out["invocations"], {"developer": 0, "reviewer": 0})
+
+    def test_resume_after_recoverable_auth_block(self):
+        self.spec.update(developer="codex", reviewer="copilot")
+        out = self.run_task(State.BLOCKED)
+        self.supervisor.factories.update(codex=Supervisor.fixture, copilot=Supervisor.fixture)
+        out = self.supervisor.run(out["id"], resume=True)
+        self.assertEqual(out["state"], State.ACCEPTED, out.get("stop_reason"))
+        self.assertEqual(out["invocations"], {"developer": 1, "reviewer": 1})
+
+    def test_role_login_requires_interactive_terminal(self):
+        with patch("sys.stdin.isatty", return_value=False):
+            with self.assertRaisesRegex(ValueError, "foreground terminal"):
+                login_role(self.settings, "codex", "developer")
 
     def test_role_cli_tool_surface_is_disabled(self):
         codex = ProposalCodex("codex", None, self.root, {}).invocation()

@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,7 +92,10 @@ class Transport:
     provider_install: Path | None
 
     def run(self, argv: list[str], cwd: Path, env: dict[str, str], timeout: float, stdin: bytes = b""):
-        wrapped = sandbox_argv(self.workspace, self.runner.temporary, ".", network=True)
+        inference = (
+            self.auth.name == "auth.json" and "exec" in argv and "--help" not in argv
+        ) or (self.auth.name == "config.json" and "--silent" in argv)
+        wrapped = sandbox_argv(self.workspace, self.runner.temporary, ".", network=inference)
         args = [*wrapped[:-1], "--bind", str(self.private), "/agent",
                 "--ro-bind", str(self.auth), f"/agent/vendor/{self.auth.name}"]
         if self.provider_install is not None:
@@ -111,6 +116,42 @@ def executable_for(settings: Settings, provider: str) -> tuple[str, Path | None]
     if cli.resolve() != install / "node_modules/@github/copilot/npm-loader.js":
         raise SandboxUnavailable("Copilot executable is outside the approved Volume CLI install")
     return "/provider/node_modules/.bin/copilot", install
+
+
+def login_role(settings: Settings, provider: str, role: str) -> int:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("role authorization requires a foreground terminal")
+    executable, _ = executable_for(settings, provider)
+    base = settings.private_directory(settings.runtime / "role-auth")
+    role_dir = settings.private_directory(base / role)
+    directory = settings.private_directory(role_dir / provider)
+    if directory.stat().st_mode & 0o077:
+        raise ValueError("role credentials require a private directory")
+    home = settings.private_directory(directory / "home")
+    tmp = settings.private_directory(directory / "tmp")
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(tmp),
+           "TMP": str(tmp), "TEMP": str(tmp)}
+    for suffix in ("cache", "config", "data", "state"):
+        env[f"XDG_{suffix.upper()}_HOME"] = str(settings.private_directory(directory / suffix))
+    if provider == "codex":
+        env.update(CODEX_HOME=str(directory), CODEX_SQLITE_HOME=str(directory))
+        argv = [executable, "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"]
+    else:
+        env["COPILOT_HOME"] = str(directory)
+        argv = [settings.executable(provider), "--no-auto-update", "--log-level=none", "login", "--device-code"]
+    auth = role_auth_file(settings, provider, role)
+    if auth.exists() or auth.is_symlink():
+        reason = auth_reason(settings, provider, role)
+        if reason:
+            raise PolicyViolation(reason)
+    settings.verify_execution_storage()
+    result = subprocess.run(argv, env=env, cwd=directory, timeout=300, umask=0o077)
+    settings.verify_execution_storage()
+    if result.returncode == 0:
+        reason = auth_reason(settings, provider, role)
+        if reason:
+            raise PolicyViolation(reason)
+    return result.returncode
 
 
 class ProviderRole:

@@ -163,10 +163,18 @@ class Supervisor:
     def run(self, task_id: str, *, resume=False) -> dict:
         task = self.status(task_id)
         state = State(task["state"])
-        if state not in ACTIVE | {State.CREATED, State.INTERRUPTED}:
+        recoverable = (
+            state == State.BLOCKED and resume and not task.get("pending")
+            and task.get("resume_state") in ACTIVE
+            and task.get("stop_reason", "").startswith(("AUTH_REQUIRED:", "RESOURCE_BLOCKED:"))
+        )
+        if not recoverable and state not in ACTIVE | {State.CREATED, State.INTERRUPTED}:
             return task
         if state != State.CREATED and not resume:
             raise ValueError("use resume for an already started task")
+        if recoverable:
+            task = self.store.transition(task, State.INTERRUPTED, "operator requested blocked-task recovery")
+            state = State.INTERRUPTED
         try:
             if task["cancel_requested"]:
                 raise Cancelled("operator requested cancellation")

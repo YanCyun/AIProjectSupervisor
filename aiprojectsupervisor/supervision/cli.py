@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ..settings import Settings
 from .engine import Supervisor
+from .providers import login_role
 
 ACTIONS = ("preflight", "run", "status", "history", "findings", "acceptance", "resume", "cancel", "cleanup", "report")
 EXCLUSIVE = frozenset({"run", "resume", "cleanup"})
@@ -12,6 +13,9 @@ def arguments(commands) -> None:
     task = commands.add_parser("task", help="manage V0.2 supervised tasks")
     task.add_argument("--json", action="store_true", help="emit compact JSON")
     actions = task.add_subparsers(dest="action", required=True)
+    login = actions.add_parser("login-role")
+    login.add_argument("role", choices=["developer", "reviewer"])
+    login.add_argument("provider", choices=["codex", "copilot"])
     create = actions.add_parser("create")
     create.add_argument("--policy", type=Path, required=True)
     for action in ACTIONS:
@@ -49,6 +53,9 @@ def selection(supervisor: Supervisor, args):
 
 
 def run(args, settings: Settings) -> int:
+    if args.action == "login-role":
+        with settings.execution():
+            return login_role(settings, args.provider, args.role)
     if args.action in EXCLUSIVE:
         with settings.execution():
             result = selection(Supervisor(settings), args)
