@@ -4,6 +4,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,11 +24,14 @@ class ProcessResult:
 class Runner:
     temporary: Path
     output_limit: int
+    check_resources: Callable[[], None] | None = None
 
     def run(
         self, argv: list[str], cwd: Path, env: dict[str, str], timeout: float,
         stdin: bytes = b"",
     ) -> ProcessResult:
+        if self.check_resources is not None:
+            self.check_resources()
         start = time.monotonic()
         deadline = start + timeout
         output = [bytearray(), bytearray()]
@@ -47,12 +51,25 @@ class Runner:
                 try:
                     selector.register(process.stdout, selectors.EVENT_READ, 0)
                     selector.register(process.stderr, selectors.EVENT_READ, 1)
+                    next_check = start + 1
+
+                    def check_if_due() -> None:
+                        nonlocal next_check
+                        now = time.monotonic()
+                        if self.check_resources is not None and now >= next_check:
+                            self.check_resources()
+                            next_check = now + 1
+
                     while selector.get_map():
+                        check_if_due()
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             status = Status.TIMED_OUT
                             break
-                        for key, _ in selector.select(remaining):
+                        wait = remaining
+                        if self.check_resources is not None:
+                            wait = min(wait, max(0, next_check - time.monotonic()))
+                        for key, _ in selector.select(wait):
                             chunk = os.read(key.fd, 65536)
                             if not chunk:
                                 selector.unregister(key.fileobj)
@@ -69,6 +86,7 @@ class Runner:
                     # before cleanup, even if a descendant outlives the leader.
                     if status == Status.SUCCEEDED:
                         while os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                            check_if_due()
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 status = Status.TIMED_OUT
@@ -81,6 +99,8 @@ class Runner:
                         pass
                     process.wait()
 
+        if self.check_resources is not None:
+            self.check_resources()
         if status == Status.SUCCEEDED and process.returncode:
             status = Status.FAILED
         return ProcessResult(

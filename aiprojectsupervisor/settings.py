@@ -14,6 +14,10 @@ ROOT_MINIMUM = 6_710_886_400  # Arena 6.125 GiB plus 128 MiB
 VOLUME_MINIMUM = 128 * 1024**2
 
 
+class ResourceBlocked(ValueError):
+    """Host storage cannot safely support this run."""
+
+
 def mounted_at(path: Path) -> dict:
     run = subprocess.run(
         ["findmnt", "--json", "--target", str(path), "--output", "TARGET,UUID,OPTIONS"],
@@ -59,18 +63,22 @@ class Settings:
             or "rw" not in mount["options"].split(",")
             or path.stat().st_dev == Path("/").stat().st_dev
         ):
-            raise ValueError(f"expected writable project volume is not mounted at {path}")
+            raise ResourceBlocked(f"expected writable project volume is not mounted at {path}")
 
     def verify_storage(self) -> None:
         self.verify_volume(self.root)
         available = shutil.disk_usage("/").free
         if available < ROOT_MINIMUM:
-            raise ValueError(
+            raise ResourceBlocked(
                 f"root filesystem is below the Arena reserve ({available} B free; "
                 f"{ROOT_MINIMUM} B required)"
             )
         if shutil.disk_usage(self.volume).free < VOLUME_MINIMUM:
-            raise ValueError("project volume has insufficient free space")
+            raise ResourceBlocked("project volume has insufficient free space")
+
+    def verify_execution_storage(self) -> None:
+        self.verify_storage()
+        self.verify_volume(self.runtime)
 
     def private_directory(self, path: Path) -> Path:
         if not path.is_relative_to(self.runtime) or path.resolve() != path:

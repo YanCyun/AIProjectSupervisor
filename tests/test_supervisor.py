@@ -9,13 +9,13 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from aiprojectsupervisor.__main__ import build_agent, main
+from aiprojectsupervisor.__main__ import build_agent, copilot_login, main, verify_copilot_config
 from aiprojectsupervisor.adapters import CodexAdapter, CopilotAdapter
 from aiprojectsupervisor.agent import MockAgent, Request, Status
 from aiprojectsupervisor.process import Runner
-from aiprojectsupervisor.settings import Settings, mounted_at
+from aiprojectsupervisor.settings import ROOT_MINIMUM, ResourceBlocked, Settings, mounted_at
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -161,6 +161,79 @@ class SupervisorTests(unittest.TestCase):
             with patch("aiprojectsupervisor.settings.shutil.disk_usage", return_value=SimpleNamespace(free=6 * 1024**3)):
                 with self.assertRaisesRegex(ValueError, "Arena reserve"):
                     CONFIG.verify_storage()
+
+    def test_uuid_mismatch_on_expected_mount_is_blocked(self):
+        actual = mounted_at(PROJECT)
+        actual["uuid"] = "wrong"
+        with patch("aiprojectsupervisor.settings.mounted_at", return_value=actual):
+            with self.assertRaisesRegex(ResourceBlocked, "not mounted"):
+                CONFIG.verify_storage()
+
+    def test_policy_rejects_low_volume_space(self):
+        with patch("aiprojectsupervisor.settings.shutil.disk_usage",
+                   side_effect=[SimpleNamespace(free=ROOT_MINIMUM), SimpleNamespace(free=10)]):
+            with self.assertRaisesRegex(ResourceBlocked, "volume has insufficient"):
+                CONFIG.verify_storage()
+
+    def test_low_space_during_run_kills_process_group(self):
+        marker = self.path / "escaped-cleanup"
+        child = f"import time; time.sleep(1.35); open({str(marker)!r}, 'w').close()"
+        executable = self.cli_fixture(
+            f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            "time.sleep(10)\n"
+        )
+        check = Mock(side_effect=[None, ResourceBlocked("simulated low space")])
+        runner = Runner(self.path, 4096, check)
+        with self.assertRaises(ResourceBlocked):
+            runner.run([executable], self.path, {}, 5)
+        time.sleep(0.45)
+        self.assertFalse(marker.exists())
+
+    def test_post_run_capacity_failure_overrides_cli_success(self):
+        executable = self.cli_fixture("print('completed')\n")
+        check = Mock(side_effect=[None, ResourceBlocked("post-run reserve breach")])
+        with self.assertRaisesRegex(ResourceBlocked, "post-run"):
+            Runner(self.path, 4096, check).run([executable], self.path, {}, 3)
+        self.assertEqual(check.call_count, 2)
+
+    def test_copilot_config_requires_private_regular_file(self):
+        config = self.path / "config.json"
+        config.touch(mode=0o600)
+        verify_copilot_config(self.path)
+        config.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "owner-only"):
+            verify_copilot_config(self.path)
+        config.unlink()
+        config.symlink_to(self.path / "outside")
+        with self.assertRaisesRegex(ValueError, "owner-only"):
+            verify_copilot_config(self.path)
+
+    def test_login_reuses_adapter_environment(self):
+        runtime = self.path / "runtime"
+        settings = Settings(self.path, CONFIG.volume, CONFIG.uuid, runtime, 1, 4096,
+                            {"codex": "codex", "copilot": "copilot"})
+        settings.private_directory(runtime)
+        runner = Runner(settings.private_directory(runtime / "tmp"), 4096)
+        expected = build_agent("copilot", settings, runner).environment
+        real_run = subprocess.run
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdout.isatty", return_value=True),
+            patch("aiprojectsupervisor.__main__.os.umask") as umask,
+            patch("aiprojectsupervisor.__main__.subprocess.run",
+                  wraps=subprocess.run) as called,
+        ):
+            def substitute(argv, **kwargs):
+                if argv[0] == "copilot":
+                    return SimpleNamespace(returncode=0)
+                return real_run(argv, **kwargs)
+            called.side_effect = substitute
+            self.assertEqual(copilot_login(settings, runner), 0)
+        umask.assert_called_once_with(0o077)
+        login = next(call for call in called.call_args_list if call.args[0][0] == "copilot")
+        self.assertEqual(login.args[0][-2:], ["login", "--device-code"])
+        self.assertEqual(login.kwargs["env"], expected)
+        self.assertEqual(login.kwargs["cwd"], runtime)
 
     def test_workspace_rejects_external_symlink(self):
         runtime = self.path / "runtime"

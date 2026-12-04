@@ -11,7 +11,7 @@ from pathlib import Path
 from .adapters import CodexAdapter, CopilotAdapter
 from .agent import Agent, MockAgent, Request, Result, Status
 from .process import Runner
-from .settings import Settings
+from .settings import ResourceBlocked, Settings
 
 
 def build_agent(name: str, settings: Settings, runner: Runner) -> Agent:
@@ -34,8 +34,41 @@ def build_agent(name: str, settings: Settings, runner: Runner) -> Agent:
         env["CODEX_HOME"] = str(settings.private_directory(home / ".codex"))
         env["CODEX_SQLITE_HOME"] = str(settings.private_directory(provider_root / "sqlite"))
         return CodexAdapter(settings.executable(name), runner, settings.runtime, env)
+    if provider_root.stat().st_mode & 0o077:
+        raise ValueError("Copilot credential directory must be owner-only")
+    verify_copilot_config(provider_root)
     env["COPILOT_HOME"] = str(provider_root)
     return CopilotAdapter(settings.executable(name), runner, settings.runtime, env)
+
+
+def verify_copilot_config(directory: Path) -> None:
+    path = directory / "config.json"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or info.st_uid != os.getuid() or info.st_mode & 0o077
+    ):
+        raise ValueError("Copilot credential config must be an owner-only regular file")
+
+
+def copilot_login(settings: Settings, runner: Runner) -> int:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("run Copilot login in a foreground terminal")
+    os.umask(0o077)
+    agent = build_agent("copilot", settings, runner)
+    directory = settings.runtime / "copilot"
+    settings.verify_execution_storage()
+    result = subprocess.run(
+        [settings.executable("copilot"), "--no-auto-update", "--log-level=none", "login", "--device-code"],
+        cwd=settings.runtime, env=agent.environment, timeout=300,
+    )
+    settings.verify_execution_storage()
+    verify_copilot_config(directory)
+    return result.returncode
+
 
 def record(path: Path, result: Result) -> None:
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -61,12 +94,16 @@ def main(argv: list[str] | None = None) -> int:
         sub.add_argument("agent", choices=["codex", "copilot", "mock"])
         if command == "run":
             sub.add_argument("--workspace", type=Path, required=True)
+    commands.add_parser("copilot-login")
     args = parser.parse_args(argv)
     try:
         settings = Settings.load(args.config, root)
         with settings.execution():
             temporary = settings.private_directory(settings.runtime / "tmp")
-            agent = build_agent(args.agent, settings, Runner(temporary, settings.output_limit))
+            runner = Runner(temporary, settings.output_limit, settings.verify_execution_storage)
+            if args.command == "copilot-login":
+                return copilot_login(settings, runner)
+            agent = build_agent(args.agent, settings, runner)
             if args.command == "probe":
                 availability = agent.availability()
                 print(json.dumps({
@@ -82,12 +119,16 @@ def main(argv: list[str] | None = None) -> int:
             if len(data) > 65536 or not data.strip():
                 raise ValueError("prompt must contain between 1 and 65536 UTF-8 bytes")
             result = agent.run(Request(data.decode("utf-8"), workspace, settings.timeout))
+            settings.verify_execution_storage()
             record(settings.runtime / "runs.jsonl", result)
             print(json.dumps(asdict(result), ensure_ascii=False))
             return 0 if result.status == Status.SUCCEEDED else 1
     except KeyboardInterrupt:
         print(json.dumps({"status": "cancelled"}))
         return 130
+    except ResourceBlocked as error:
+        print(json.dumps({"status": "resource_blocked", "error": str(error)}, ensure_ascii=False))
+        return 2
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "configuration_error", "error": str(error)}, ensure_ascii=False))
         return 2
