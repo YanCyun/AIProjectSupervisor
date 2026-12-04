@@ -2,6 +2,8 @@
 
 AIProjectSupervisor 提供可替換的 AI Agent 介面。V0.1 以 Codex 為主要開發 Agent，並提供 Copilot 監督 Adapter。核心可在相同介面下使用 Mock 進行離線驗證。
 
+V0.1（`v0.1.0`）已通過離線回歸以及 Codex、Copilot 實機驗收。
+
 - [需求](docs/requirements.md)
 - [架構](docs/architecture.md)
 - [驗收條件](docs/acceptance-criteria.md)

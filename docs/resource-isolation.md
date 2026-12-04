@@ -23,3 +23,7 @@ cd /mnt/HC_Volume_107742261/projects/AIProjectSupervisor && PYTHONDONTWRITEBYTEC
 這會使用 Supervisor 的 Copilot CLI 1.0.120 與隔離環境執行官方 `login --device-code`。終端顯示網址和一次性代碼後，以有既有 Copilot Pro 權限的 GitHub 帳號在瀏覽器完成授權。若系統 keychain 不可用，CLI 可能詢問是否接受本機明文 fallback。使用者自行決定後，CLI 使用權限受限的 `.runtime/copilot/config.json`。前景登入以 300 秒為限，輸出只顯示在前景終端。請勿在聊天貼上一次性代碼或憑證。 [GitHub Copilot CLI 官方登入說明](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli)
 
 登入後再次檢查資源、檔案權限及隔離，再以既有方案在 Synthetic Repository 發出一次最小唯讀請求。以真實回覆、退出碼、延遲及程序回收做驗收，模型及額度未揭露時列為 UNKNOWN。
+
+## 最終驗收
+
+使用者已完成隔離環境的 GitHub 裝置授權。驗收時 Copilot 設定檔為單一連結正規檔，權限 `0600`，隔離目錄 `0700`。唯讀非互動 Copilot 推論已通過，兩個 Provider 的最終結果與資源快照收錄於[驗收紀錄](acceptance-criteria.md)。Arena U11 門檻、餘裕及 Arena RC4 凍結範圍維持不變。
