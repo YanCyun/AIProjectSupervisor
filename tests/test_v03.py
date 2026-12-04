@@ -261,6 +261,62 @@ class VolumeTests(unittest.TestCase):
         self.assertEqual([x["passed"] for x in result], [True, True])
         self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_volume_cmake_multifile_build_and_ctest(self):
+        from aiprojectsupervisor.supervision.tools import cmake_distribution
+
+        runtime = Path(__file__).resolve().parents[1] / ".runtime"
+        if cmake_distribution(runtime) is None:
+            self.skipTest("verified Volume-local CMake is unavailable")
+        self.settings.verify_volume(runtime)
+        runner = Runner(self.tmp, 32768)
+        marker = self.tmp / "synthetic-credential"
+        marker.write_text("fixture only")
+        files = {
+            "CMakeLists.txt": """cmake_minimum_required(VERSION 3.20)
+project(fixture LANGUAGES CXX)
+enable_testing()
+add_executable(check main.cpp answer.cpp)
+add_custom_target(boundary ALL
+  COMMAND /usr/bin/python3 /workspace/probe.py VERBATIM)
+add_test(NAME expected_answer COMMAND check)
+""",
+            "probe.py": "from pathlib import Path\n"
+                        f"assert not Path({str(marker)!r}).exists()\n"
+                        "assert not Path('/workspace/escape').exists()\n"
+                        "try:\n"
+                        "    Path('/workspace/unauthorized').touch()\n"
+                        "except OSError:\n"
+                        "    pass\n"
+                        "else:\n"
+                        "    raise AssertionError('worktree unexpectedly writable')\n",
+            "answer.hpp": "int answer();\n",
+            "main.cpp": '#include "answer.hpp"\nint main(){return answer() == 42 ? 0 : 1;}\n',
+            "answer.cpp": '#include "answer.hpp"\nint answer(){return 40;}\n',
+        }
+        for name, content in files.items():
+            (self.src / name).write_text(content)
+        git(self.src, "add", ".")
+        git(self.src, "commit", "-qm", "CMake fixture with reproducible CTest failure")
+        baseline = git(self.src, "rev-parse", "HEAD")
+        (self.src / "escape").symlink_to(marker)
+        plan = tool_plan([
+            {"argv": ["cmake", "-S", "/workspace", "-B", "/tmp/build",
+                      "-DCMAKE_CXX_COMPILER=/usr/bin/g++"]},
+            {"argv": ["cmake", "--build", "/tmp/build", "--parallel", "1"]},
+            {"argv": ["ctest", "--test-dir", "/tmp/build", "--output-on-failure"]},
+        ])
+        result = run_plan(plan, self.src, runner, lambda: None, runtime=runtime)
+        self.assertEqual([x["passed"] for x in result], [True, True, False], result)
+        (self.src / "answer.hpp").write_text("constexpr int expected = 42;\nint answer();\n")
+        (self.src / "answer.cpp").write_text('#include "answer.hpp"\nint answer(){return expected;}\n')
+        result = run_plan(plan, self.src, runner, lambda: None, runtime=runtime)
+        self.assertEqual([x["passed"] for x in result], [True, True, True], result)
+        self.assertEqual(git(self.src, "rev-parse", "HEAD"), baseline)
+        self.assertEqual(git(self.src, "diff", "--name-only").splitlines(), [b"answer.cpp", b"answer.hpp"])
+        self.assertEqual((self.src / "main.cpp").read_text(), files["main.cpp"])
+        self.assertEqual(marker.read_text(), "fixture only")
+        self.assertFalse((self.src / "unauthorized").exists())
+
     def test_tool_symlink_escape_is_rejected(self):
         escaped = self.tmp / "external"
         escaped.write_text("synthetic")
