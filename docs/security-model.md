@@ -15,3 +15,5 @@
 ### 角色登入後的 Transport 負向複驗
 
 使用兩個獨立的合成憑證及套用實際 Transport 掛載程式。兩個 Bubblewrap 執行均確認另一角色的合成憑證及 workspace 外的合成主機檔案不可見，角色憑證與唯讀工作目錄不可改寫。各角色能在自己的隔離 HOME 和暫存建立檔案，前一角色的測試檔不會出現在後一角色的環境。此次 Copilot 的憑證格式檢查仍阻擋實機推論，因此未以此結果判定真實 Provider 的工具面已驗證。
+
+V0.2 角色的 Copilot 設定檔可以包含 CLI 產生的註解。解析發生在本機，仍執行原本的存放路徑、掛載及權限檢查。可解析的中繼資料不授予工具、寫入或額外的付費權限。真實 Developer 與 Reviewer 使用獨立的 Provider Transport，兩次均成功完成模型請求。Reviewer 的保存事件未出現工具執行事件；尚無真實模型負向工具嘗試紀錄。既有合成 Bubblewrap 跨角色及唯讀探測仍是隔離強制性的證據。 [Authentication](authentication.md)

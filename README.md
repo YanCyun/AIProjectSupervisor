@@ -77,4 +77,4 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 
 [Task 生命週期](docs/task-lifecycle.md) · [Rule Engine](docs/rule-engine.md) · [Worktree 與隔離](docs/worktree-isolation.md) · [安全邊界](docs/security-model.md) · [V0.2 驗收](docs/v0.2-acceptance.md)
 
-最近一次 V0.2 Preflight 確認兩個角色的憑證權限正確，Codex 通過本地格式檢查，但 Copilot Reviewer 的設定檔無法解析。Task 保留原預算並停在 `AUTH_REQUIRED`。須先完成有效的 Reviewer 角色登入，再 Resume。 [V0.2 複驗結果](docs/v0.2-acceptance.md)
+V0.2 已修復 Copilot CLI 註解格式誤判，兩個角色使用原隔離憑證成功執行一次真實推論。真實 Reviewer 回覆未通過結構驗收，原 Task 的牆鐘預算已到期，正式 Release 仍待有效審查。 [Authentication](docs/authentication.md) · [V0.2 複驗結果](docs/v0.2-acceptance.md)
