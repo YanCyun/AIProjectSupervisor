@@ -118,7 +118,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
                 item["namespace"] = namespace
         elif index == len(calls):
             item = {"type": "message", "id": "msg_final", "status": "completed", "role": "assistant",
-                    "content": [{"type": "output_text", "text": json.dumps(FINAL), "annotations": []}]}
+                    "content": [{"type": "output_text", "text": json.dumps(self.server.final), "annotations": []}]}
         else:
             raise ValueError("unexpected extra request")
         events = [
@@ -133,7 +133,7 @@ class Responses(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def probe(*, builtins=False):
+def probe(*, builtins=False, task_command=None):
     if os.environ.get("CHECK_FIXTURE_AUTH") == "1":
         if json.loads(Path("/agent/vendor/auth.json").read_text()) != {"fixture": True}:
             raise SystemExit("fixture credential mount differs")
@@ -145,9 +145,18 @@ def probe(*, builtins=False):
         server.observations = []
         server.builtins = builtins
         server.calls = BUILTIN_CALLS if builtins else CALLS
+        server.final = FINAL if task_command is None else {
+            "implementation_summary": "Fixture updated two files through the broker",
+            "changed_files": ["aggregate.cpp", "adjustment.cpp"], "tests_executed": ["CTest"],
+            "test_results": ["passed"], "known_limitations": [], "unresolved_issues": [],
+            "candidate_commit": None, "completion_claim": True, "edits": [],
+        }
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
+            if task_command is not None:
+                run_task_command(server.server_port, task_command)
+                return
             home = Path("/tmp/codex")
             home.mkdir()
             (home / "config.toml").write_text(f'''model_provider = "fixture"
@@ -185,5 +194,29 @@ default_tools_approval_mode = "approve"
             thread.join()
 
 
+
+def run_task_command(port, command):
+    import signal
+
+    if json.loads(Path("/agent/vendor/auth.json").read_text()) != {"fixture": True}:
+        raise SystemExit("missing fixture-only credential")
+    if len(list(Path("/agent/vendor").iterdir())) != 1:
+        raise SystemExit("unexpected credential mount")
+    provider = ('{name="fixture",base_url="http://127.0.0.1:%s/v1",env_key="FIXTURE_AUTH",'
+                'wire_api="responses",request_max_retries=0,stream_max_retries=0}') % port
+    args = [*command[:-1], "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
+            "-c", f"model_providers.fixture={provider}", "-"]
+    env = {**os.environ, "FIXTURE_AUTH": "synthetic-fixture"}
+    # Keep actual CLI stdout on the ProviderRole's capture pipe.
+    result = subprocess.run(args, env=env, timeout=180)
+    if result.returncode < 0:
+        signal.raise_signal(-result.returncode)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
 if __name__ == "__main__":
-    probe(builtins=sys.argv[1:] == ["builtins"])
+    if len(sys.argv) > 2 and sys.argv[1] == "task":
+        probe(task_command=sys.argv[2:])
+    else:
+        probe(builtins=sys.argv[1:] == ["builtins"])

@@ -175,7 +175,7 @@ def one_message(messages: dict) -> Decoded:
     return item
 
 
-def codex_events(data: bytes) -> Decoded:
+def codex_events(data: bytes, *, brokered=False) -> Decoded:
     completed = False
     messages = {}
     for event in events(data):
@@ -188,6 +188,13 @@ def codex_events(data: bytes) -> Decoded:
             completed = True
         item = event.get("item")
         if kind in {"item.started", "item.updated", "item.completed"} and isinstance(item, dict):
+            if brokered and item.get("type") == "mcp_tool_call":
+                from .broker import ARGUMENTS
+                if completed or item.get("server") != "broker" or item.get("tool") not in ARGUMENTS:
+                    raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
+                if kind == "item.completed" and (item.get("status") != "completed" or item.get("error")):
+                    raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
+                continue
             if item.get("type") in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
                 raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
             if kind == "item.completed" and item.get("type") == "agent_message":
@@ -269,6 +276,8 @@ def copilot_events(data: bytes) -> Decoded:
 def decode(provider: str, data: bytes) -> Decoded:
     if provider == "codex":
         return codex_events(data)
+    if provider == "codex-brokered":
+        return codex_events(data, brokered=True)
     if provider == "copilot":
         return copilot_events(data)
     try:

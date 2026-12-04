@@ -22,6 +22,7 @@ from .policy import (
     BROKERED_AGENT_BLOCK, NATIVE_AGENT_BLOCK, PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec,
 )
 from .evidence import Vault, analyze, from_raw, sha
+from .broker_task import PIPELINE, independent_pipeline, prepare, recovery_snapshot, verified_changes
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
@@ -42,8 +43,9 @@ RoleFactory = Callable[[dict, str, int], Role]
 
 
 class Supervisor:
-    def __init__(self, settings: Settings, factories: dict[str, RoleFactory] | None = None):
+    def __init__(self, settings: Settings, factories: dict[str, RoleFactory] | None = None, *, synthetic_broker=None):
         self.settings = settings
+        self.synthetic_broker = synthetic_broker
         self.global_policy = Path.home() / ".codex/AGENTS.md"
         self.settings.verify_volume(settings.root)
         settings.private_directory(settings.runtime)
@@ -170,7 +172,8 @@ class Supervisor:
     def routing_decision(self, task: dict, role: str, plan: dict) -> dict:
         observations = {}
         for provider in plan["providers"]:
-            if provider in self.factories:
+            if provider in self.factories or (self.synthetic_broker is not None and role == "developer"
+                    and provider == "codex" and task["spec"].get("developer_mode") == "BROKERED_AGENT"):
                 observations[provider] = Availability(True)
             elif provider in ADAPTERS:
                 reason = auth_reason(self.settings, provider, role)
@@ -189,7 +192,14 @@ class Supervisor:
         if task["spec"].get("developer_mode") == "NATIVE_AGENT":
             return [NATIVE_AGENT_BLOCK]
         if task["spec"].get("developer_mode") == "BROKERED_AGENT":
-            return [BROKERED_AGENT_BLOCK]
+            if self.synthetic_broker is None:
+                return [BROKERED_AGENT_BLOCK]
+            spec = task["spec"]
+            if (spec["reviewer"] != "mock" or spec["routing"]["reviewer"]["providers"] != ["mock"]
+                    or spec["budget"]["fix_rounds"] != 0
+                    or any(spec["budget"][role] != 1 for role in ("developer", "reviewer"))
+                    or len(spec["tests"]) != 1 or any(spec["tests"][0].get(k) != v for k, v in PIPELINE.items())):
+                return ["synthetic broker requires a mock reviewer, fixed one-use budgets and an independent pipeline"]
         reasons = []
         roles = ("reviewer",) if task["spec"].get("fixed_candidate") else ("developer", "reviewer")
         for role in roles:
@@ -230,7 +240,7 @@ class Supervisor:
     def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
         if task["spec"].get("developer_mode") == "NATIVE_AGENT":
             raise SandboxUnavailable(NATIVE_AGENT_BLOCK)
-        if task["spec"].get("developer_mode") == "BROKERED_AGENT":
+        if task["spec"].get("developer_mode") == "BROKERED_AGENT" and self.synthetic_broker is None:
             raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
         plan = task["spec"].get("routing", {}).get(role)
         if not plan:
@@ -294,14 +304,15 @@ class Supervisor:
         factory = self.factories.get(provider)
         if factory is None:
             check_provider_window()
-        prompt = request.prompt if factory else provider_prompt(provider, role, request)
+        brokered = role == "developer" and spec.get("developer_mode") == "BROKERED_AGENT"
+        prompt = request.prompt if factory else provider_prompt(provider, role, request, brokered=brokered)
         binding = {
             "task_id": task["id"], "invocation_id": uuid4().hex,
             "role": role, "number": invocation, "provider": provider,
             "cli_version": None if factory else ADAPTERS[provider],
             "baseline": spec["baseline"], "candidate": task["candidate"], "policy_sha": task["policy_sha"],
             "context_sha": fingerprint(request.prompt), "prompt_sha": sha(prompt.encode()), "workspace": path.name,
-            "wire_format": "mock" if factory else provider, "started_at": time.time(),
+            "wire_format": "codex-brokered" if brokered else "mock" if factory else provider, "started_at": time.time(),
             "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA_VERSION,
             "decoder_version": DECODER_VERSION,
         }
@@ -321,13 +332,21 @@ class Supervisor:
                 raise EvidenceLimit("raw response exceeds remaining evidence budget")
 
         model = None
+        session = None
         try:
             if factory is None:
                 root = self.settings.private_directory(self.base / task["id"] / f"{role}-invocation-{invocation}")
                 tmp = self.settings.private_directory(root / "runner")
                 local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
                 port = ProviderRole(self.settings, provider, role, root, local_runner)
-                result = port.run(request, capture)
+                if brokered:
+                    if self.synthetic_broker is None:
+                        raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
+                    session = prepare(self.settings, task, binding, path, root,
+                                      partial(self.guard, task["id"], deadline))
+                    result = port.run_brokered(request, capture, session, synthetic=self.synthetic_broker)
+                else:
+                    result = port.run(request, capture)
                 model = port.model
             else:
                 result = factory(task, role, invocation).run(request)
@@ -366,6 +385,16 @@ class Supervisor:
         if result.status != Status.SUCCEEDED or value is None:
             raise RoleFailure(result.status if result.status != Status.SUCCEEDED else Status.INVALID_RESPONSE,
                               analysis.get("failure_detail"))
+        if session is not None:
+            if value["edits"] or not value.get("completion_claim"):
+                raise PolicyViolation("brokered result must declare completion without proposing edits")
+            raw_binding, raw = vault.load(task, binding["invocation_id"])
+            if raw_binding["wire_format"] != "codex-brokered":
+                raise PolicyViolation("brokered evidence wire format differs")
+            edits, provenance = verified_changes(session, task, binding, path, raw.stdout)
+            task = self.store.save(task, "verified_import", {**provenance, "invocation": binding["invocation_id"],
+                                                              "synthetic": True})
+            value = {**value, "edits": edits}
         return task, value
 
     def usage(self, task_id: str) -> dict:
@@ -401,6 +430,11 @@ class Supervisor:
         state = State(task["state"])
         if resume and task["spec"].get("developer_mode") == "BROKERED_AGENT" and task.get("pending"):
             if state in ACTIVE:
+                active = next((e["data"] for e in reversed(self.store.history(task_id))
+                               if e["kind"] == "invocation" and e["data"].get("role") == task["pending"]), None)
+                if active and task["pending"] == "developer":
+                    interrupted = recovery_snapshot(self.settings, self.base / task_id, task, active)
+                    task = self.store.save(task, "broker_recovery", interrupted)
                 return self.store.transition(task, State.INTERRUPTED,
                                              "brokered invocation requires manual evidence reconciliation",
                                              resume_state=state)
@@ -570,7 +604,8 @@ class Supervisor:
     def develop(self, task: dict, path: Path, deadline: float, runner: Runner) -> dict:
         baseline = task["spec"]["baseline"]
         context = {"candidate": task["candidate"], "previous_acceptance": task.get("decision") or task.get("previous_decision")}
-        if task["spec"]["developer"] not in self.factories:
+        brokered = task["spec"].get("developer_mode") == "BROKERED_AGENT"
+        if not brokered and task["spec"]["developer"] not in self.factories:
             context["files"] = self.development_context(task, path)
         task, response = self.invoke(task, "developer", path, context, deadline)
         if not clean(path):
@@ -594,6 +629,12 @@ class Supervisor:
                                                              "plan_sha": fingerprint(plan)})
             if any(not result["passed"] and action["required"] for result, action in zip(outputs, plan)):
                 raise PolicyViolation("required developer tool failed; worktree retained")
+        if brokered:
+            outcome = independent_pipeline(task, path, runner, partial(self.guard, task["id"], deadline),
+                                           self.settings.runtime, deadline)
+            task = self.store.save(task, "independent_pipeline", outcome)
+            if not outcome["passed"]:
+                raise PolicyViolation("independent CMake pipeline failed")
         self.guard(task["id"], deadline)
         attempt = task["attempt"] + 1
         git(path, "commit", "-q", "--no-gpg-sign", "-m", f"Task {task['id']} candidate {attempt}")
@@ -617,7 +658,14 @@ class Supervisor:
             raise
         rules = {"passed": bool(changes), "changes": changes, "diff_sha": diff_sha}
         tests = []
-        for definition in spec["tests"]:
+        if spec.get("developer_mode") == "BROKERED_AGENT":
+            commit_tree = git(reviewer, "rev-parse", "HEAD^{tree}").decode().strip()
+            pipeline = next((e["data"] for e in reversed(self.store.history(task["id"]))
+                             if e["kind"] == "independent_pipeline" and e["digest"] == fingerprint(e["data"])), None)
+            if not pipeline or not pipeline["passed"] or pipeline["candidate_tree"] != commit_tree:
+                raise PolicyViolation("independent pipeline does not match the candidate tree")
+            tests.append(pipeline)
+        for definition in (() if tests else spec["tests"]):
             self.guard(task["id"], deadline)
             result = run_test(definition, reviewer, runner.temporary, runner, deadline - time.time())
             tests.append(result)
@@ -652,6 +700,8 @@ class Supervisor:
             if not clean(reviewer):
                 raise PolicyViolation("reviewer changed its worktree")
             decision = gate(task, task["rules"], task["tests"], review)
+            if spec.get("developer_mode") == "BROKERED_AGENT":
+                decision["synthetic"] = True
             decision["evidence_refs"] = [e["digest"] for e in self.store.history(task["id"])
                                          if e["kind"] in {"candidate", "validation", "raw_response", "response_analysis"} and e["data"].get("candidate") == task["candidate"]]
             decision["accepted_at"] = time.time() if decision["verdict"] == "ACCEPT" else None
