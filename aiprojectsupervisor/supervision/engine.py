@@ -163,7 +163,8 @@ class Supervisor:
     def run(self, task_id: str, *, resume=False) -> dict:
         task = self.status(task_id)
         state = State(task["state"])
-        recoverable = (
+        retry_review = resume and state == State.BLOCKED and self.can_retry_review(task)
+        recoverable = retry_review or (
             state == State.BLOCKED and resume and not task.get("pending")
             and task.get("resume_state") in ACTIVE
             and task.get("stop_reason", "").startswith(("AUTH_REQUIRED:", "RESOURCE_BLOCKED:"))
@@ -173,7 +174,9 @@ class Supervisor:
         if state != State.CREATED and not resume:
             raise ValueError("use resume for an already started task")
         if recoverable:
-            task = self.store.transition(task, State.INTERRUPTED, "operator requested blocked-task recovery")
+            reason = "completed reviewer response rejected; retry within budget" if retry_review else "operator requested blocked-task recovery"
+            task = self.store.transition(task, State.INTERRUPTED, reason,
+                                         pending=None if retry_review else task.get("pending"))
             state = State.INTERRUPTED
         try:
             if task["cancel_requested"]:
@@ -226,6 +229,22 @@ class Supervisor:
                 target, reason = State.FAILED, type(error).__name__
             return self.store.transition(task, target, reason, resume_state=state, stop_reason=reason)
 
+    def can_retry_review(self, task: dict) -> bool:
+        if (
+            task.get("resume_state") != State.REVIEWING or task.get("pending") != "reviewer"
+            or task.get("stop_reason") != "provider result: invalid_response"
+            or not task.get("candidate") or not task.get("rules") or not task.get("tests")
+            or task["invocations"]["reviewer"] >= task["spec"]["budget"]["reviewer"]
+        ):
+            return False
+        recent = [item["data"] for item in self.store.history(task["id"])
+                  if item["kind"] in {"invocation", "provider_result"}]
+        return (
+            len(recent) >= 2 and recent[-2].get("role") == "reviewer"
+            and recent[-2].get("number") == task["invocations"]["reviewer"]
+            and recent[-1].get("role") == "reviewer" and recent[-1].get("status") == "succeeded"
+        )
+
     def execute(self, task: dict, folder: Path, repo: Path, developer: Path, runner: Runner, deadline: float) -> dict:
         spec = task["spec"]
         baseline = spec["baseline"]
@@ -253,6 +272,9 @@ class Supervisor:
                 if task["attempt"] - 1 >= spec["budget"]["fix_rounds"]:
                     task = self.store.transition(task, State.REJECTED, "fix round budget exhausted")
                 else:
+                    for role in ("developer", "reviewer"):
+                        if task["invocations"][role] >= spec["budget"][role]:
+                            raise BudgetExhausted(f"{role} invocation budget exhausted")
                     task = self.store.transition(task, State.FIXING, "new candidate requested")
         return task
 

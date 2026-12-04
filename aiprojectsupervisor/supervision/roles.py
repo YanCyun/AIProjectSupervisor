@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from typing import Protocol
 
@@ -36,7 +37,7 @@ class FixtureRole:
         return Result("mock", Status.SUCCEEDED, response=canonical(answer).decode())
 
 
-def body(result: Result, max_bytes: int) -> dict:
+def body(result: Result, max_bytes: int, *, json_fence=False) -> dict:
     if result.status != Status.SUCCEEDED:
         raise RoleFailure(result.status)
     if not isinstance(result.response, str):
@@ -45,6 +46,11 @@ def body(result: Result, max_bytes: int) -> dict:
     if len(data) > max_bytes:
         raise RoleFailure(Status.OUTPUT_LIMIT)
     content_check(data)
+    if json_fence:
+        # Accept a single complete JSON code block without any surrounding prose.
+        fence = re.fullmatch(rb"```(?:json)?[ \t]*\r?\n(.+?)\r?\n```", data.strip(), re.DOTALL)
+        if fence:
+            data = fence[1]
     try:
         value = json.loads(data)
     except ValueError as exc:
@@ -77,7 +83,7 @@ def developer_response(result: Result, max_bytes: int) -> dict:
 
 
 def review_response(result: Result, max_bytes: int) -> dict:
-    value = body(result, max_bytes)
+    value = body(result, max_bytes, json_fence=True)
     if value.get("verdict") not in {"APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE"}:
         raise RoleFailure(Status.INVALID_RESPONSE)
     findings = value.get("findings")

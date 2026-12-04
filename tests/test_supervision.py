@@ -283,6 +283,18 @@ class V02Tests(unittest.TestCase):
         self.assertEqual(out["state"], State.ACCEPTED, out.get("stop_reason"))
         self.assertEqual(out["invocations"], {"developer": 1, "reviewer": 1})
 
+    def test_completed_invalid_review_can_retry_fenced_json_without_rebuilding(self):
+        import json
+        self.spec["fixtures"]["reviewer"] = [
+            "not JSON", "```json\n" + json.dumps(APPROVE) + "\n```",
+        ]
+        out = self.run_task(State.BLOCKED)
+        candidate = out["candidate"]
+        again = self.supervisor.run(out["id"], resume=True)
+        self.assertEqual(again["state"], State.ACCEPTED, again.get("stop_reason"))
+        self.assertEqual(again["invocations"], {"developer": 1, "reviewer": 2})
+        self.assertEqual(again["candidate"], candidate)
+
     def test_role_login_requires_interactive_terminal(self):
         with patch("sys.stdin.isatty", return_value=False):
             with self.assertRaisesRegex(ValueError, "foreground terminal"):
