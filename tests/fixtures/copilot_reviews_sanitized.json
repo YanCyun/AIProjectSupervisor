@@ -1,0 +1,14 @@
+[
+  {
+    "historical_invocation": 1,
+    "historical_suffix_characters": 477,
+    "sanitization": "Original wording removed. Preserves APPROVE, empty findings, and evaluative prose outside a complete fence.",
+    "response": "```json\n{\"verdict\":\"APPROVE\",\"findings\":[]}\n```\nThe synthetic change meets a requirement and the checks pass."
+  },
+  {
+    "historical_invocation": 2,
+    "historical_suffix_characters": 301,
+    "sanitization": "Original wording removed. Preserves APPROVE, empty findings, and evaluative prose outside a complete fence.",
+    "response": "```json\n{\"verdict\":\"APPROVE\",\"findings\":[]}\n```\nThe synthetic behavior is consistent with the acceptance criteria."
+  }
+]

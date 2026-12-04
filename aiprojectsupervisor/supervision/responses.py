@@ -4,9 +4,9 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-DECODER_VERSION = "2"
+DECODER_VERSION = "3"
 SCHEMA_VERSION = "2"
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 VERDICTS = ("APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE")
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 FINDING_STRINGS = ("id", "category", "file", "description", "evidence", "expected", "fix", "requirement_id")
@@ -109,6 +109,23 @@ def normalize(text: str) -> dict:
     return value
 
 
+COPILOT_ENVELOPE_VERSION = "copilot-json-fence/1"
+NEUTRAL_PREFIXES = frozenset({"", "Here is the structured review:", "The structured review follows:"})
+NEUTRAL_SUFFIXES = frozenset({"", "End of structured response.", "The JSON block contains the structured review."})
+
+
+def copilot_envelope(text: str) -> dict:
+    """Accept framing only from a small vocabulary without review assertions."""
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").strip()
+    candidates = list(FENCE.finditer(text))
+    if len(candidates) != 1:
+        raise ResponseError(Failure.AMBIGUOUS_RESPONSE if candidates else Failure.INVALID_JSON)
+    candidate = candidates[0]
+    if text[:candidate.start()].strip() not in NEUTRAL_PREFIXES or text[candidate.end():].strip() not in NEUTRAL_SUFFIXES:
+        raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+    return normalize(candidate[1])
+
+
 @dataclass(frozen=True)
 class Decoded:
     text: str
@@ -200,6 +217,12 @@ def copilot_events(data: bytes) -> Decoded:
             raise ResponseError(Failure.INVALID_JSON)
         if kind in {"session.error", "abort"} or (kind == "session.idle" and payload.get("aborted")):
             raise ResponseError(Failure.INCOMPLETE_STREAM)
+        if kind == "session.task_complete" and payload.get("success") is False:
+            raise ResponseError(Failure.INCOMPLETE_STREAM)
+        if kind == "result":
+            codes = [obj["exitCode"] for obj in (event, payload) if "exitCode" in obj]
+            if any(type(code) is not int or code != 0 for code in codes):
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
         if kind == "assistant.usage" and (
             payload.get("finishReason") in ("length", "content_filter")
             or payload.get("contentFilterTriggered") is True

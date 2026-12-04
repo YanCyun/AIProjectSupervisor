@@ -31,6 +31,9 @@ def provider_prompt(provider: str, role: str, request: Request) -> str:
     )
     if provider == "codex":
         format_rule += " The CLI enforces the supplied output schema."
+    elif provider == "copilot":
+        format_rule += " Stop immediately after the final closing brace. Do not explain the verdict outside the object."
+
     data = {
         "instructions": [
             format_rule,

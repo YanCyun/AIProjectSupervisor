@@ -8,10 +8,10 @@ from unittest.mock import patch
 from aiprojectsupervisor.agent import Result, Status
 from aiprojectsupervisor.process import ProcessResult
 from aiprojectsupervisor.settings import Settings
-from aiprojectsupervisor.supervision.evidence import from_raw
+from aiprojectsupervisor.supervision.evidence import Vault, analyze, from_raw
 from aiprojectsupervisor.supervision.engine import Supervisor
-from aiprojectsupervisor.supervision.providers import ProposalCodex, ProposalCopilot, ProviderRole
-from aiprojectsupervisor.supervision.responses import Failure, ResponseError, decode, normalize
+from aiprojectsupervisor.supervision.providers import ProposalCodex, ProposalCopilot, ProviderRole, role_auth_file
+from aiprojectsupervisor.supervision.responses import Failure, ResponseError, copilot_envelope, decode, normalize
 from aiprojectsupervisor.supervision.roles import RoleFailure, review_response
 from aiprojectsupervisor.supervision.sandbox import gate
 from aiprojectsupervisor.supervision.tasks import State
@@ -96,6 +96,12 @@ class DecoderTests(unittest.TestCase):
         self.assert_decode_error("copilot", completion(APPROVE)[:-12], Failure.INCOMPLETE_STREAM)
         self.assert_decode_error("copilot", stream(START, event("session.idle", aborted=True)), Failure.INCOMPLETE_STREAM)
 
+    def test_copilot_result_failure_vetoes_completed_turn(self):
+        for terminal in ({"type": "result", "exitCode": 1}, event("result", exitCode=1),
+                         event("session.task_complete", success=False)):
+            self.assert_decode_error("copilot", completion(APPROVE) + stream(terminal),
+                                     Failure.INCOMPLETE_STREAM)
+
     def test_provider_truncation_and_tool_events(self):
         self.assert_decode_error("copilot", stream(
             START, event("assistant.usage", finishReason="length"), END), Failure.OUTPUT_TRUNCATED)
@@ -131,6 +137,58 @@ class DecoderTests(unittest.TestCase):
         with self.assertRaises(RoleFailure) as exc:
             review_response(Result("fixture", Status.SUCCEEDED, response=json.dumps(value)), 4096)
         self.assertEqual(exc.exception.detail, Failure.SEMANTIC_VALIDATION_FAILED)
+
+
+class EnvelopeCompatibilityTests(unittest.TestCase):
+    @staticmethod
+    def fenced(payload=APPROVE):
+        return "```json\n" + payload + "\n```"
+
+    def test_only_neutral_framing_can_be_ignored(self):
+        message = "Here is the structured review:\n" + self.fenced() + "\nEnd of structured response."
+        self.assertEqual(copilot_envelope(message)["verdict"], "APPROVE")
+        with self.assertRaises(ResponseError):
+            normalize(message)
+        for text in ("Verdict: REQUEST_CHANGES.", "One additional high severity finding.", "Needs an extra test."):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(ResponseError, "AMBIGUOUS_RESPONSE"):
+                    copilot_envelope(self.fenced() + "\n" + text)
+
+    def test_sanitized_historical_evaluative_prose_stays_rejected(self):
+        fixtures = json.loads((ROOT / "tests/fixtures/copilot_reviews_sanitized.json").read_text())
+        self.assertEqual([x["historical_invocation"] for x in fixtures], [1, 2])
+        for item in fixtures:
+            with self.subTest(invocation=item["historical_invocation"]):
+                with self.assertRaisesRegex(ResponseError, "AMBIGUOUS_RESPONSE"):
+                    copilot_envelope(item["response"])
+
+    def test_competing_json_and_incomplete_fences_rejected(self):
+        for text in (self.fenced() + "\n" + self.fenced(CHANGES),
+                     self.fenced() + "\n" + CHANGES):
+            with self.subTest(text=text), self.assertRaisesRegex(ResponseError, "AMBIGUOUS_RESPONSE"):
+                copilot_envelope(text)
+        with self.assertRaisesRegex(ResponseError, "INVALID_JSON"):
+            copilot_envelope(self.fenced()[:-3])
+
+    def test_compatibility_does_not_override_invalid_schema_or_truncation(self):
+        wrapped = "Here is the structured review:\n" + self.fenced('{"verdict":"APPROVE"}')
+        result = Result("copilot", Status.SUCCEEDED, response=wrapped)
+        meta, value = analyze("reviewer", result, 4096, bound_copilot=True)
+        self.assertIsNone(value)
+        self.assertEqual(meta["failure_detail"], Failure.SCHEMA_VALIDATION_FAILED)
+        result = Result("copilot", Status.OUTPUT_LIMIT, response=self.fenced(), error=Failure.OUTPUT_TRUNCATED)
+        meta, value = analyze("reviewer", result, 4096, bound_copilot=True)
+        self.assertIsNone(value)
+        self.assertEqual(meta["failure_detail"], Failure.OUTPUT_TRUNCATED)
+
+    def test_codex_reviewer_role_storage_separate_from_developer(self):
+        reviewer = role_auth_file(CONFIG, "codex", "reviewer")
+        developer = role_auth_file(CONFIG, "codex", "developer")
+        self.assertNotEqual(reviewer.parent, developer.parent)
+        argv = ProposalCodex("codex", None, ROOT, {}).invocation()
+        self.assertIn("read-only", argv)
+        self.assertIn("--output-schema", argv)
+        self.assertIn("--ephemeral", argv)
 
 
 class ProviderCompatibilityE2E(unittest.TestCase):
@@ -257,6 +315,21 @@ class ProviderCompatibilityE2E(unittest.TestCase):
         task, _ = self.run_fixture(completion(APPROVE))
         decision = gate(task, {"passed": False}, task["tests"], task["decision"]["review"])
         self.assertEqual(decision["verdict"], "REJECT")
+
+    def test_compatible_framing_requires_matching_persisted_fingerprint(self):
+        message = "Here is the structured review:\n" + EnvelopeCompatibilityTests.fenced()
+        task, record = self.run_fixture(completion(message))
+        self.assertEqual(task["state"], State.ACCEPTED, task.get("stop_reason"))
+        loaded = self.supervisor.vault(task["id"])
+        target = loaded.folder / record["file"]
+        target.write_bytes(target.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ResponseError, "EVIDENCE_INCOMPLETE"):
+            loaded.reprocess(task, record["invocation_id"])
+
+        with patch.object(Vault, "load", side_effect=ResponseError(Failure.EVIDENCE_INCOMPLETE)):
+            task, _ = self.run_fixture(completion(message))
+        self.assertEqual(task["state"], State.BLOCKED)
+        self.assertIsNone(task.get("decision"))
 
     def test_budget_and_deadline_extension_preserve_history_and_candidate(self):
         self.spec["budget"] = {"reviewer": 1, "fix_rounds": 1}

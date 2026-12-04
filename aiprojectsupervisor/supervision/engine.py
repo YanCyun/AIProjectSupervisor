@@ -2,6 +2,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Callable
@@ -11,9 +12,9 @@ from ..agent import Status
 from ..process import ProcessResult, Runner
 from ..settings import ResourceBlocked, Settings
 from .policy import PolicyViolation, allow_path, content_check, policy_snapshot, validate_spec
-from .evidence import Vault, analyze, sha
+from .evidence import Vault, analyze, from_raw, sha
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt
-from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure
+from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
 from .tasks import ACTIVE, Cancelled, EvidenceLimit, State, Store, canonical, fingerprint
@@ -199,7 +200,18 @@ class Supervisor:
             "invocation_id": binding["invocation_id"], "model": model,
             "exit_code": result.exit_code, "elapsed_seconds": result.elapsed_seconds,
         })
-        analysis, value = analyze(role, result, self.settings.output_limit)
+        bound_copilot = False
+        if factory is None and provider == "copilot" and role == "reviewer" and result.status == Status.SUCCEEDED:
+            try:
+                raw_binding, raw = vault.load(task, binding["invocation_id"])
+                recaptured, _ = from_raw(provider, raw_binding["wire_format"], raw)
+                bound_copilot = recaptured == result
+            except ResponseError:
+                pass
+            if not bound_copilot:
+                result = replace(result, status=Status.INVALID_RESPONSE, response=None,
+                                 error=Failure.EVIDENCE_INCOMPLETE)
+        analysis, value = analyze(role, result, self.settings.output_limit, bound_copilot=bound_copilot)
         task = self.store.save(task, "response_analysis", {
             **analysis, "invocation_id": binding["invocation_id"], "model": model,
             "candidate": binding["candidate"], "role": role,

@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from ..adapters import failure_status
@@ -13,7 +14,8 @@ from ..agent import Result, Status
 from ..process import ProcessResult
 from ..settings import Settings
 from .policy import PolicyViolation, SECRET
-from .responses import DECODER_VERSION, SCHEMA_VERSION, Failure, ResponseError, decode, normalize
+from .responses import (COPILOT_ENVELOPE_VERSION, DECODER_VERSION, SCHEMA_VERSION, Failure, ResponseError,
+                        copilot_envelope, decode, normalize)
 from .roles import RoleFailure, developer_response, review_response
 from .tasks import Store, canonical, fingerprint
 
@@ -48,7 +50,7 @@ def from_raw(provider: str, wire: str, raw: ProcessResult) -> tuple[Result, str 
     return Result(provider, Status.SUCCEEDED, raw.elapsed, raw.code, response=message.text), message.model
 
 
-def analyze(role: str, result: Result, max_bytes: int) -> tuple[dict, dict | None]:
+def analyze(role: str, result: Result, max_bytes: int, *, bound_copilot=False) -> tuple[dict, dict | None]:
     analysis = {"decoder_version": DECODER_VERSION, "normalized_sha": None,
                 "stream_complete": result.status == Status.SUCCEEDED,
                 "parsing_result": "not_completed", "validation_result": "not_run"}
@@ -59,6 +61,19 @@ def analyze(role: str, result: Result, max_bytes: int) -> tuple[dict, dict | Non
             analysis["parsing_result"] = "passed"
         except ResponseError as error:
             analysis["parsing_result"] = error.detail
+            if bound_copilot and role == "reviewer" and result.agent == "copilot":
+                try:
+                    value = copilot_envelope(result.response)
+                except ResponseError as compatibility_error:
+                    if compatibility_error.detail != Failure.INVALID_JSON:
+                        analysis["parsing_result"] = compatibility_error.detail
+                        analysis["failure_detail"] = compatibility_error.detail
+                        return analysis, None
+                else:
+                    analysis["normalized_sha"] = fingerprint(value)
+                    analysis["parsing_result"] = "passed"
+                    analysis["compatibility_envelope"] = COPILOT_ENVELOPE_VERSION
+                    result = replace(result, response=canonical(value).decode())
     parse = review_response if role == "reviewer" else developer_response
     try:
         value = parse(result, max_bytes)
@@ -196,7 +211,8 @@ class Vault:
     def reprocess(self, task: dict, invocation_id: str) -> dict:
         raw, process = self.load(task, invocation_id)
         result, model = from_raw(raw["provider"], raw["wire_format"], process)
-        analysis, value = analyze(raw["role"], result, self.settings.output_limit)
+        analysis, value = analyze(raw["role"], result, self.settings.output_limit,
+                                  bound_copilot=raw["wire_format"] == "copilot")
         prior_analyses = [
             event for event in self.store.history(task["id"])
             if event["kind"] == "response_analysis" and event["data"].get("invocation_id") == invocation_id
