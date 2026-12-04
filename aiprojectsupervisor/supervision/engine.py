@@ -164,17 +164,26 @@ class Supervisor:
         task = self.status(task_id)
         state = State(task["state"])
         retry_review = resume and state == State.BLOCKED and self.can_retry_review(task)
-        recoverable = retry_review or (
+        deadline_recovery = (
+            state == State.BLOCKED and resume and task.get("deadline_extension")
+            and task.get("stop_reason") == "task wall time exhausted"
+            and self.store.effective_deadline(task) > time.time()
+        )
+        recoverable = retry_review or deadline_recovery or (
             state == State.BLOCKED and resume and not task.get("pending")
             and task.get("resume_state") in ACTIVE
-            and task.get("stop_reason", "").startswith(("AUTH_REQUIRED:", "RESOURCE_BLOCKED:"))
+            and (task.get("stop_reason") or "").startswith(("AUTH_REQUIRED:", "RESOURCE_BLOCKED:"))
         )
         if not recoverable and state not in ACTIVE | {State.CREATED, State.INTERRUPTED}:
             return task
         if state != State.CREATED and not resume:
             raise ValueError("use resume for an already started task")
         if recoverable:
-            reason = "completed reviewer response rejected; retry within budget" if retry_review else "operator requested blocked-task recovery"
+            reason = "operator requested blocked-task recovery"
+            if retry_review:
+                reason = "completed reviewer response rejected; retry within budget"
+            elif deadline_recovery:
+                reason = "operator authorized additional execution time"
             task = self.store.transition(task, State.INTERRUPTED, reason,
                                          pending=None if retry_review else task.get("pending"))
             state = State.INTERRUPTED
@@ -190,7 +199,8 @@ class Supervisor:
                 raise PolicyViolation("in-flight provider or candidate update needs manual reconciliation")
             self.validate(task)
             if State(task["state"]) == State.INTERRUPTED:
-                task = self.store.transition(task, State(task["resume_state"]), "resume after checkpoint verification")
+                task = self.store.transition(task, State(task["resume_state"]), "resume after checkpoint verification",
+                                             stop_reason=None)
             if State(task["state"]) == State.PREFLIGHT:
                 preflight = self.preflight(task)
                 task = self.store.save(task, "preflight", preflight)
@@ -199,7 +209,7 @@ class Supervisor:
             folder = self.settings.private_directory(self.base / task_id)
             temporary = self.settings.private_directory(folder / "tmp")
             baseline = task["spec"]["baseline"]
-            deadline = task["started_at"] + task["spec"]["budget"]["wall_seconds"]
+            deadline = self.store.effective_deadline(task)
             watchdog = partial(self.guard, task_id, deadline)
             runner = Runner(temporary, self.settings.output_limit, watchdog)
             watchdog()

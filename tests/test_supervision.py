@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -294,6 +295,50 @@ class V02Tests(unittest.TestCase):
         self.assertEqual(again["state"], State.ACCEPTED, again.get("stop_reason"))
         self.assertEqual(again["invocations"], {"developer": 1, "reviewer": 2})
         self.assertEqual(again["candidate"], candidate)
+
+    def test_authorized_deadline_preserves_history_and_budget(self):
+        task = self.supervisor.create(self.spec)
+        started = time.time() - 3700
+        task = self.supervisor.store.transition(task, State.PREFLIGHT, "fixture", started_at=started)
+        task = self.supervisor.store.save(task, "fixture_budget", {}, invocations={"developer": 1, "reviewer": 1})
+        task = self.supervisor.store.transition(task, State.BLOCKED, "task wall time exhausted",
+                                                stop_reason="task wall time exhausted", resume_state=State.PREFLIGHT)
+        before = self.supervisor.store.history(task["id"])
+        updated = self.supervisor.store.extend_deadline(task, 3600, "test authorization", authorized=True)
+        event = updated["deadline_extension"]
+        self.assertEqual(event["original_deadline"], started + 3600)
+        self.assertEqual(event["previous_deadline"], event["original_deadline"])
+        self.assertEqual(event["new_deadline"], event["authorized_at"] + 3600)
+        self.assertEqual(event["blocked_transition_sha"], before[-1]["digest"])
+        self.assertEqual(updated["invocations"], {"developer": 1, "reviewer": 1})
+        self.assertEqual(updated["spec"]["budget"], task["spec"]["budget"])
+        self.assertEqual(updated["created_at"], task["created_at"])
+        self.assertEqual(updated["started_at"], started)
+        self.assertEqual(self.supervisor.store.history(task["id"])[:-1], before)
+        self.assertEqual(self.supervisor.store.effective_deadline(updated), event["new_deadline"])
+
+    def test_deadline_extension_requires_authorization_and_safe_checkpoint(self):
+        task = self.supervisor.create(self.spec)
+        with self.assertRaisesRegex(ValueError, "explicit operator"):
+            self.supervisor.store.extend_deadline(task, 3600, "test", authorized=False)
+        with self.assertRaisesRegex(ValueError, "deadline-blocked"):
+            self.supervisor.store.extend_deadline(task, 3600, "test", authorized=True)
+        self.assertEqual(len(self.supervisor.store.history(task["id"])), 1)
+
+    def test_deadline_resume_uses_existing_candidate_and_remaining_review(self):
+        task = self.supervisor.create(self.spec)
+        self.spec["fixtures"]["reviewer"] = [APPROVE]
+        with patch.object(self.supervisor, "review", side_effect=KeyboardInterrupt):
+            out = self.supervisor.run(task["id"])
+        expected = out["candidate"]
+        with patch("aiprojectsupervisor.supervision.engine.time.time", return_value=out["started_at"]+3700):
+            out = self.supervisor.run(task["id"], resume=True)
+            self.assertEqual(out["stop_reason"], "task wall time exhausted")
+            self.supervisor.store.extend_deadline(out, 3600, "test approval", authorized=True)
+            out = self.supervisor.run(task["id"], resume=True)
+        self.assertEqual(out["state"], State.ACCEPTED, out.get("stop_reason"))
+        self.assertEqual(out["candidate"], expected)
+        self.assertEqual(out["invocations"], {"developer": 1, "reviewer": 1})
 
     def test_role_login_requires_interactive_terminal(self):
         with patch("sys.stdin.isatty", return_value=False):

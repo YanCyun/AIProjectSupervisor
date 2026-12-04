@@ -155,6 +155,57 @@ class Store:
         return self.save(task, "transition", {"from": previous, "to": target, "reason": reason},
                          recovery=target in STOPS, state=target, **changes)
 
+    def effective_deadline(self, task: dict) -> float:
+        original = task["started_at"] + task["spec"]["budget"]["wall_seconds"]
+        extension = task.get("deadline_extension")
+        if extension is None:
+            return original
+        if extension["task_id"] != task["id"] or extension["original_deadline"] != original:
+            raise ValueError("deadline extension does not match the task")
+        if not any(
+            event["kind"] == "deadline_extension" and event["data"] == extension
+            and event["digest"] == fingerprint(extension)
+            for event in self.history(task["id"])
+        ):
+            raise ValueError("deadline extension has no matching audit event")
+        return extension["new_deadline"]
+
+    def extend_deadline(self, task: dict, seconds: int, reason: str, *, authorized: bool) -> dict:
+        if authorized is not True:
+            raise ValueError("explicit operator authorization is required")
+        if type(seconds) is not int or not 1 <= seconds <= 3600:
+            raise ValueError("extension must be between 1 and 3600 seconds")
+        if not reason.strip() or len(reason) > 400:
+            raise ValueError("a bounded authorization reason is required")
+        if (
+            task["state"] != State.BLOCKED or task.get("stop_reason") != "task wall time exhausted"
+            or task.get("pending") or task.get("cancel_requested") or task.get("resume_state") not in ACTIVE
+        ):
+            raise ValueError("only a deadline-blocked task with a safe checkpoint can be extended")
+        now = time.time()
+        previous = self.effective_deadline(task)
+        if previous > now:
+            raise ValueError("the task already has an active deadline")
+        history = self.history(task["id"])
+        prior = history[-1]
+        if (
+            prior["kind"] != "transition" or prior["data"].get("to") != State.BLOCKED
+            or prior["data"].get("reason") != "task wall time exhausted"
+            or prior["digest"] != fingerprint(prior["data"])
+        ):
+            raise ValueError("missing deadline-stop transition evidence")
+        extension = {
+            "task_id": task["id"], "original_deadline": task["started_at"] + task["spec"]["budget"]["wall_seconds"],
+            "previous_deadline": previous, "new_deadline": now + seconds, "duration_seconds": seconds,
+            "authorized_at": now, "authorization_reason": reason, "invocations_used": task["invocations"],
+            "attempt": task["attempt"], "elapsed_wall_seconds": now - task["started_at"],
+            "evidence_bytes_used": sum(len(canonical(event["data"])) for event in history),
+            "candidate": task["candidate"], "policy_sha": task["policy_sha"],
+            "budget": task["spec"]["budget"], "blocked_transition_sha": prior["digest"],
+            "resume_state": task["resume_state"],
+        }
+        return self.save(task, "deadline_extension", extension, deadline_extension=extension)
+
     def request_cancel(self, task_id: str) -> dict:
         task = self.get(task_id)
         if State(task["state"]) == State.CREATED:
