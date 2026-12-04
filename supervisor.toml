@@ -1,0 +1,12 @@
+[storage]
+volume = "/mnt/HC_Volume_107742261"
+uuid = "7c76d2fd-941e-46fe-a8a1-16096b361f39"
+runtime = ".runtime"
+
+[execution]
+timeout_seconds = 60
+output_limit_bytes = 1048576
+
+[executables]
+codex = "codex"
+copilot = ".runtime/provider-cli/node_modules/.bin/copilot"
