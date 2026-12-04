@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import signal
 import time
 import shutil
 import tempfile
@@ -85,6 +86,44 @@ class CodexProtocolTests(unittest.TestCase):
                           stream, indent=2)
 
 
+    def test_builtin_tools_do_not_return_resources_or_request_interactive_approval(self):
+        if not shutil.which("codex"):
+            self.skipTest("local Codex unavailable")
+        base = CONFIG.private_directory(CONFIG.runtime / "workspaces")
+        with tempfile.TemporaryDirectory(dir=base) as directory:
+            root = Path(directory)
+            empty = CONFIG.private_directory(root / "empty")
+            temporary = CONFIG.private_directory(root / "runner")
+            mock = CONFIG.private_directory(root / "mock")
+            session = self.new_broker(root)
+            with broker_endpoint(session, root / "ipc", 45) as (endpoint, errors):
+                argv = sandbox_argv(empty, mock, ".")
+                argv[-1:-1] = ["--ro-bind", str(endpoint), "/broker.sock",
+                                "--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
+                result = Runner(temporary, 65536, CONFIG.verify_execution_storage).run(
+                    [*argv, "/usr/bin/python3", "/fixture.py", "builtins"], empty, {"PATH": "/usr/bin:/bin"}, 40)
+            self.assertFalse(errors)
+            self.assertEqual(result.code, 0, (result.stdout, result.stderr))
+            report = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual(report["exit"], 0, result.stdout)
+            self.assertEqual(session.sequence, 0)
+            outputs = [item["builtin_result"] for item in report["observations"][1:]]
+            self.assertEqual(len(outputs), 10, outputs)
+            # Retain exact outcomes when explicitly collecting sanitized fixture evidence.
+            if os.environ.get("AI_SUPERVISOR_CAPTURE_BUILTINS") == "1":
+                capture = CONFIG.private_directory(base / "exec-probe")
+                fd = os.open(capture / "builtin-safety.json", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w") as stream:
+                    json.dump({"offline": True, "outputs": outputs}, stream, indent=2)
+            self.assertEqual(json.loads(outputs[0]), {"resources": []})
+            self.assertIn("unknown MCP server", outputs[1])
+            self.assertIn("resources/templates/list failed", outputs[2])
+            for index in (3, 4, 5, 7, 8):
+                self.assertTrue(outputs[index].startswith("resources/read failed:"), outputs[index])
+                self.assertTrue(outputs[index].endswith("request denied"), outputs[index])
+            self.assertIn("unknown MCP server", outputs[6])
+            self.assertEqual(outputs[9], "request_user_input is unavailable in Default mode")
+
     def new_broker(self, root, *, slow=False):
         workspace = CONFIG.private_directory(root / "candidate")
         if slow:
@@ -110,6 +149,33 @@ class CodexProtocolTests(unittest.TestCase):
                 yield peer
         finally:
             os.close(fd)
+
+    def test_killed_broker_leaves_unreachable_socket_and_interrupted_journal(self):
+        base = CONFIG.private_directory(CONFIG.runtime / "workspaces")
+        with tempfile.TemporaryDirectory(dir=base) as directory:
+            root = Path(directory)
+            session = self.new_broker(root)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    with broker_endpoint(session, root / "ipc", 10):
+                        time.sleep(8)
+                finally:
+                    os._exit(99)
+            endpoint = root / "ipc" / "broker.sock"
+            try:
+                end = time.monotonic() + 4
+                while not endpoint.exists() and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertTrue(endpoint.is_socket())
+            finally:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            with self.assertRaises(ConnectionRefusedError), self.connect(endpoint):
+                self.fail("stale broker allowed a connection")
+            self.assertEqual(reconcile_journal(session.evidence, session.binding), "INTERRUPTED")
+            with self.assertRaises(FileExistsError):
+                self.new_broker(root)
 
     def test_ipc_expiration_and_no_reuse(self):
         base = CONFIG.private_directory(CONFIG.runtime / "workspaces")

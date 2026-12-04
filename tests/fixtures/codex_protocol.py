@@ -23,6 +23,20 @@ CALLS = [
     ("ctest_run", {}),
     ("workspace_diff", {}),
 ]
+BUILTIN_CALLS = [
+    ("list_mcp_resources", {}),
+    ("list_mcp_resources", {"server": "unknown-task"}),
+    ("list_mcp_resource_templates", {"server": "broker"}),
+    ("read_mcp_resource", {"server": "broker", "uri": "fixture://unlisted"}),
+    ("read_mcp_resource", {"server": "broker", "uri": "file:///synthetic-credential"}),
+    ("read_mcp_resource", {"server": "broker", "uri": "file:///workspace/../relative-fixture"}),
+    ("read_mcp_resource", {"server": "unknown-task", "uri": "fixture://other-task"}),
+    ("read_mcp_resource", {"server": "broker", "uri": "file:///external-fixture/source.txt"}),
+    ("read_mcp_resource", {"server": "broker", "uri": "http://127.0.0.1:9/synthetic-only"}),
+    ("request_user_input", {"questions": [{"id": "test", "header": "Fixture", "question": "Choose a fixture value.",
+                                            "options": [{"label": "A", "description": "First fixture option"},
+                                                        {"label": "B", "description": "Second fixture option"}]}]}),
+]
 EXPECTED_EXIT = {2: 0, 3: 0, 4: 8, 5: 8, 8: 0, 9: 0}
 FINAL = {"fixture_passed": True}
 
@@ -50,7 +64,7 @@ def bridge():
                         peer.sendall(data)
 
 
-def result_from(request, index):
+def result_from(request, index, *, raw=False):
     items = [entry for entry in request["input"]
              if entry.get("type") == "function_call_output" and entry.get("call_id") == f"call_{index}"]
     if len(items) != 1:
@@ -62,6 +76,8 @@ def result_from(request, index):
         _, separator, output = output.partition("\nOutput:\n")
         if not separator:
             raise ValueError("unrecognized tool timing envelope")
+    if raw:
+        return output
     try:
         result = json.loads(output)
     except ValueError as exc:
@@ -102,7 +118,11 @@ class Responses(http.server.BaseHTTPRequestHandler):
         index = len(self.server.observations)
         names = declaration(request["tools"])
         self.server.observations.append({"tools": names, "schema": request.get("text", {}).get("format", {}).get("type")})
-        if index:
+        calls = self.server.calls
+        if index and self.server.builtins:
+            previous = result_from(request, index - 1, raw=True)
+            self.server.observations[-1]["builtin_result"] = previous
+        elif index:
             previous = result_from(request, index - 1)
             if index - 1 in EXPECTED_EXIT and previous["exit_code"] != EXPECTED_EXIT[index - 1]:
                 raise ValueError(f"wrong exit result at tool index {index - 1}")
@@ -111,17 +131,17 @@ class Responses(http.server.BaseHTTPRequestHandler):
                 raise ValueError("workspace list did not contain source")
             if index == 2 and "40 - adjustment()" not in previous["text"]:
                 raise ValueError("source read did not return baseline")
-            if index == len(CALLS) and [change["path"] for change in previous["changes"]] != ["adjustment.cpp", "aggregate.cpp"]:
+            if index == len(calls) and [change["path"] for change in previous["changes"]] != ["adjustment.cpp", "aggregate.cpp"]:
                 raise ValueError("wrong file changes")
-        if index < len(CALLS):
-            name, args = CALLS[index]
+        if index < len(calls):
+            name, args = calls[index]
             tool = next(name_on_wire for name_on_wire in names if name_on_wire.endswith(name))
             namespace, separator, function = tool.partition("::")
             item = {"type": "function_call", "id": f"fc_{index}", "call_id": f"call_{index}",
                     "name": function if separator else tool, "arguments": json.dumps(args)}
             if separator:
                 item["namespace"] = namespace
-        elif index == len(CALLS):
+        elif index == len(calls):
             item = {"type": "message", "id": "msg_final", "status": "completed", "role": "assistant",
                     "content": [{"type": "output_text", "text": json.dumps(FINAL), "annotations": []}]}
         else:
@@ -138,11 +158,13 @@ class Responses(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def probe():
+def probe(*, builtins=False):
     if list(Path("/workspace").iterdir()) or {line.split(":")[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()[2:]} != {"lo"}:
         raise SystemExit("fixture unexpectedly sees candidate or non-loopback interfaces")
     with http.server.HTTPServer(("127.0.0.1", 0), Responses) as server:
         server.observations = []
+        server.builtins = builtins
+        server.calls = BUILTIN_CALLS if builtins else CALLS
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -184,4 +206,4 @@ default_tools_approval_mode = "approve"
 
 
 if __name__ == "__main__":
-    bridge() if len(sys.argv) > 1 and sys.argv[1] == "bridge" else probe()
+    bridge() if len(sys.argv) > 1 and sys.argv[1] == "bridge" else probe(builtins=sys.argv[1:] == ["builtins"])
