@@ -243,6 +243,20 @@ class VolumeTests(unittest.TestCase):
         self.assertIn("SECURITY_BLOCKED", result["stop_reason"])
         self.assertEqual(result["invocations"], {"developer": 0, "reviewer": 0})
 
+    def test_brokered_agent_blocks_unverified_live_transport(self):
+        spec = {**self.spec(), "developer": "codex", "developer_mode": "BROKERED_AGENT"}
+        spec.pop("fixtures")
+        for invalid_limit in (0, 41, True):
+            with self.assertRaises(ValueError):
+                self.supervisor.create({**spec, "tool_call_limit": invalid_limit})
+        task = self.supervisor.create(spec)
+        self.assertEqual(task["spec"]["tool_call_limit"], 40)
+        with patch.object(self.supervisor, "invoke_selected", side_effect=AssertionError):
+            result = self.supervisor.run(task["id"])
+        self.assertEqual(result["state"], State.BLOCKED)
+        self.assertIn("CAPABILITY_BLOCKED", result["stop_reason"])
+        self.assertEqual(result["invocations"], {"developer": 0, "reviewer": 0})
+
     def test_synthetic_tool_boundary_and_cleanup(self):
         runner = Runner(self.tmp, 4096)
         marker = self.tmp / "host-secret"
