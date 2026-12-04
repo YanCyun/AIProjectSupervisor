@@ -13,3 +13,7 @@ SQLite 同時提交任務更新與 Audit Event。事件保存原因、時間、�
 中斷後使用 `task resume <id>`。Supervisor 重新核對 repository identity、Baseline、Policy、工作樹及驗收證據。已保存的 Candidate 可沿用，未完成的測試可重跑。若外部呼叫或 Candidate 寫入在崩潰時仍處於未確認狀態，保留現場並標記 `BLOCKED`，避免重複呼叫或提交。未發出 Provider 請求的登入阻擋可在登入後 Resume。取消以持久旗標通知執行中的程序監控，並與最終 ACCEPTED 轉移做原子檢查。
 
 `task acceptance` 會複核 Candidate 和 Audit Evidence。已接受的 Candidate 或 Policy 變動時，既有決策失效。驗收不包含合併、推送或部署。
+
+## 經授權延長期限
+
+已因 Wall Time 耗盡而阻擋的 Task，在沒有不明 in-flight 呼叫或取消時，操作者可用 `task extend-deadline <id> --seconds <1–3600> --reason "<授權原因>" --authorize` 加開期限。新窗口從授權生效時間起算。指令在同一筆 SQLite 交易追加原始、前一個和新期限、Task／Candidate／Policy 身分、原本的預算用量與阻擋轉移雜湊。Task 仍為 BLOCKED，接著需用 `task resume <id>` 驗證檢查點後恢復。Stage、歷史、Provider 呼叫數、原始預算及起始時間均保留。

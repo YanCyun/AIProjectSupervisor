@@ -10,3 +10,12 @@
 | V1.0 | 完整 AI 專案監督平台 |
 
 V0.1 已發布。V0.2 工作流及離線驗收已完成，真實端對端待角色登入。V0.3 待獨立授權。
+
+## 後續設計項目
+
+- 將 Task 的 Active Execution Time、Total Wall Time、Provider Timeout、Human Approval Wait 與 Authorized Deadline Extension 分開建模。
+- 管理 Provider 憑證的建立、檢查、更新及撤銷生命週期。
+- 定義結構化回覆相容性及 Parser 版本，將 Provider 請求結果與 Parser Failure 分開。
+- 設計不可變的原始回覆證據，綁定 Task、Candidate、Policy 與 Invocation。以可稽核的 Reprocessing 重用有完備來源的回覆。
+
+上述設計的版本歸屬待個別規劃。本次只新增有明確授權及稽核的期限延長。

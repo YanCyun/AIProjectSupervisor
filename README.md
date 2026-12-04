@@ -77,4 +77,4 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 
 [Task 生命週期](docs/task-lifecycle.md) · [Rule Engine](docs/rule-engine.md) · [Worktree 與隔離](docs/worktree-isolation.md) · [安全邊界](docs/security-model.md) · [V0.2 驗收](docs/v0.2-acceptance.md)
 
-V0.2 已修復 Copilot CLI 註解格式誤判，兩個角色使用原隔離憑證成功執行一次真實推論。真實 Reviewer 回覆未通過結構驗收，原 Task 的牆鐘預算已到期，正式 Release 仍待有效審查。 [Authentication](docs/authentication.md) · [V0.2 複驗結果](docs/v0.2-acceptance.md)
+V0.2 已修復 Copilot CLI 註解格式誤判。原 Task 經明確授權延長後，沿用既有 Candidate 完成最後一次 Reviewer 推論。回覆格式仍未達結構驗收，Reviewer 呼叫預算用完，正式 Release Gate 尚未通過。 [Authentication](docs/authentication.md) · [V0.2 複驗結果](docs/v0.2-acceptance.md)
