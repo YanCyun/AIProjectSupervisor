@@ -25,3 +25,10 @@
 | 最終狀態 | V0.1 離線回歸與 Codex 實機通過，Copilot 待使用者完成隔離 CLI 登入後重驗。未建版本 Tag。 |
 
 全程使用獨立 Synthetic Repository。前後複核沒有測試子程序殘留。未修改 Arena、Stock、排程、服務、交易環境或安全門檻。
+
+## Copilot Authentication & Final Acceptance 交接
+
+- **狀態為 PARTIAL_PASS。** Copilot CLI 1.0.120 及非互動旗標相容性通過，GitHub 裝置授權待使用者完成。登入、方案、模型與實際執行額度尚未取得可驗證結果。
+- 離線回歸更新為 24 項全數通過。新增 UUID 偏差、Volume 低容量、執行期間和執行後保護、憑證檔案權限及登入環境一致性測試。使用模擬容量值。
+- 沿用 Codex 既有驗收。這次修改共用的資源檢查與 Copilot 登入部分，Codex 參數、環境與設定沿用。
+- 正式 Tag 仍以兩個 Provider 的真實驗收為前提。 [儲存隔離檢查及登入步驟](resource-isolation.md)

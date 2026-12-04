@@ -58,3 +58,7 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 └── tests/
     └── test_supervisor.py
 ```
+
+### Copilot 裝置登入
+
+在前景 shell 由專案根目錄執行 `PYTHONDONTWRITEBYTECODE=1 python3 -m aiprojectsupervisor copilot-login`。指令與 Adapter 共用 Volume 上的 Copilot 執行檔與隔離環境。請由使用者在瀏覽器完成 GitHub 裝置授權。 [資源隔離與登入交接](docs/resource-isolation.md)
