@@ -1,0 +1,15 @@
+# Task 生命週期
+
+```text
+CREATED → PREFLIGHT → DEVELOPING → DEVELOPED → VALIDATING → REVIEWING
+                                                   REVIEWING → ACCEPTED
+                                                   REVIEWING → CHANGES_REQUESTED → FIXING → DEVELOPED
+```
+
+任務執行中可進入 `BLOCKED`、`FAILED`、`INTERRUPTED` 或 `CANCELLED`。修正回合用完則為 `REJECTED`。開發 Agent 只提供聲明和修改提案。Supervisor 核對實際 Git 狀態，建立 Candidate，再交給獨立測試與審查。
+
+SQLite 同時提交任務更新與 Audit Event。事件保存原因、時間、流水號與 Evidence SHA-256。Audit Trail 採 append-only 語意，主機管理員仍可改寫資料庫。紀錄保留角色呼叫計數、Provider 狀態、測試退出碼、預期輸出比對、stdout/stderr 雜湊、候選版與 Finding。
+
+中斷後使用 `task resume <id>`。Supervisor 重新核對 repository identity、Baseline、Policy、工作樹及驗收證據。已保存的 Candidate 可沿用，未完成的測試可重跑。若外部呼叫或 Candidate 寫入在崩潰時仍處於未確認狀態，保留現場並標記 `BLOCKED`，避免重複呼叫或提交。未發出 Provider 請求的登入阻擋可在登入後 Resume。取消以持久旗標通知執行中的程序監控，並與最終 ACCEPTED 轉移做原子檢查。
+
+`task acceptance` 會複核 Candidate 和 Audit Evidence。已接受的 Candidate 或 Policy 變動時，既有決策失效。驗收不包含合併、推送或部署。

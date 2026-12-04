@@ -25,3 +25,5 @@ Provider 啟動時分別設定 Volume 上的 HOME、XDG cache/config/data/state�
 Task CLI → SQLite Task/Audit → Supervisor → Policy、Worktrees、Role Ports、Test Runner、Acceptance Gate。每輪證據綁定 Baseline、Candidate、Policy 及雜湊。Reviewer 使用獨立的 Candidate 工作樹和提示詞；Developer 的聲明及會話不會交給 Reviewer。接受決策只在 Supervisor 產生。
 
 Git 寫入限於 Volume 上的任務專用 Git repository，測試額外使用 OS sandbox。V0.1 的 CLI、Adapter 與資源門檻維持相容。
+
+Supervisor 用角色介面從預設組裝層選擇 Provider；測試可注入 Role Port。Developer 產生受控文字提案，Supervisor 檢查後提交 Candidate。Reviewer 使用獨立的輸入和 Candidate。測試沙箱與受限的 Provider Transport 是兩條獨立路徑，V0.1 Adapter 原有入口仍可用。

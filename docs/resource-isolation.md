@@ -27,3 +27,9 @@ cd /mnt/HC_Volume_107742261/projects/AIProjectSupervisor && PYTHONDONTWRITEBYTEC
 ## 最終驗收
 
 使用者已完成隔離環境的 GitHub 裝置授權。驗收時 Copilot 設定檔為單一連結正規檔，權限 `0600`，隔離目錄 `0700`。唯讀非互動 Copilot 推論已通過，兩個 Provider 的最終結果與資源快照收錄於[驗收紀錄](acceptance-criteria.md)。Arena U11 門檻、餘裕及 Arena RC4 凍結範圍維持不變。
+
+## V0.2 任務隔離
+
+Task SQLite、Git repository、Worktree、角色暫存與測試暫存皆位於指定 Volume。根磁碟與 Volume 門檻沿用 V0.1。Task 與程序執行前、中、後仍會核對掛載及容量。共用鎖限制同時執行的 Supervisor／Provider 作業。
+
+本版使用小型 Fixture 串行驗收。預設 3 個修正回合，Developer 與 Reviewer 各最多 4 次呼叫，任務上限 60 分鐘，個別 Provider 逾時上限 600 秒，Evidence 預設 1 MiB。V0.2 真實驗收 Policy 將兩種角色的呼叫各限制在 2 次。沒有自動購買額度、API Key 傳遞或 Provider Fallback。

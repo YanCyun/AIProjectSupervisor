@@ -1,0 +1,13 @@
+# V0.2 安全邊界
+
+| 邊界 | 限制 |
+| --- | --- |
+| Developer | 模型回傳完整文字替換或刪除提案。Supervisor 先驗證允許的路徑、操作與內容，再寫入自己的 Worktree 和 Git。角色沒有任意主機寫入權，也不繼承外層 Codex Full Access。 |
+| Reviewer | 使用獨立 Candidate 及 diff、政策、驗收條件、測試證據。審查回覆是資料，最終決策由確定性 Gate 寫入。 |
+| OS | Worktree 是版本隔離。Bubblewrap 才負責檔案與程序邊界。測試隔離網路；遠端 Provider 的推論需要網路，所以其受驗版本的工具停用設定是額外前提。 |
+| Provider | 以已驗證版本的 CLI 做無工具提案，工作目錄為空白隔離目錄。角色憑證檔以唯讀方式掛入獨立程序。Supervisor 不轉送呼叫端的 API Key 或 GitHub 認證環境變數，也不搬移全域 Codex HOME、互動憑證或歷史。 |
+| 稽核 | 歷史與 Evidence SHA-256 提供核對依據。持有主機儲存寫入權限的管理員可以改寫資料庫，這不是防竄改日誌。 |
+
+提供固定範圍的 Vendor CLI、無工具提示與 OS 掛載隔離。通用對外網路政策、敵意工作負載的集中記憶體／CPU 控制及跨 Provider Fallback 留待後續獨立設計。本版只針對小型可信政策與 Synthetic Repository 驗收。
+
+正式實機之前，請從前景終端用 `task login-role developer codex` 及 `task login-role reviewer copilot` 完成獨立授權。登入資料位於 `.runtime/role-auth/<role>/<provider>/`，由 Git 忽略。V0.1 的授權檔不會自動匯入。遇到缺少授權、隔離不支援、額度不足或未知的付費風險時保持阻擋。避免在聊天或報告貼入裝置代碼及憑證。
