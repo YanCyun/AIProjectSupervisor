@@ -82,3 +82,7 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 ## V0.3 開發與驗收
 
 新 Task 預設 Codex Developer 與獨立 Codex Reviewer。以 `task capabilities`、`task credential-status <role> <provider>`、`task quota-status <provider>` 和 `task usage <task-id>` 查看能力、登入、額度及執行帳本。額度只有可靠來源的數值可以進入路由，未知值仍受有限 Task 預算約束。V0.3 Release Tag 等待確認。 [V0.3 Release Readiness](docs/v0.3-readiness.md)
+
+### V0.3 Brokered Agent 支援範圍
+
+Brokered Agent 可修改既有且獲授權的普通 UTF-8 檔案。新增、刪除、Binary 修改、symlink／hardlink 操作、Native Shell、Native File Tools 與任意網路工具未支援。多檔修改可能部分完成。外部實機受網路隔離條件阻擋。 [安全驗收與能力矩陣](docs/v0.3-production-security.md)
