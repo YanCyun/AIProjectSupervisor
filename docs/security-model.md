@@ -19,3 +19,5 @@
 V0.2 角色的 Copilot 設定檔可以包含 CLI 產生的註解。解析發生在本機，仍執行原本的存放路徑、掛載及權限檢查。可解析的中繼資料不授予工具、寫入或額外的付費權限。真實 Developer 與 Reviewer 使用獨立的 Provider Transport，兩次均成功完成模型請求。Reviewer 的保存事件未出現工具執行事件；尚無真實模型負向工具嘗試紀錄。既有合成 Bubblewrap 跨角色及唯讀探測仍是隔離強制性的證據。 [Authentication](authentication.md)
 
 V0.2 的 Response Evidence 在解碼前以專用權限寫入 Volume，保留精確 stdout/stderr 與稽核指紋。Evidence 目錄不進入 Provider namespace。偵測到疑似憑證時只記錄狀態與原因。離線重處理驗證原始綁定與內容雜湊；若證據缺漏、截斷或同一串流出現衝突完成訊息，停止貢獻驗收結果。 [Evidence Schema](evidence-schema.md)
+
+Final Copilot Review 實機確認獨立 mount namespace、唯讀 workspace 和角色憑證、未掛入 Developer 憑證或主機 root，以及工具限制參數。沒有觀察到工具執行事件。真實模型負向工具嘗試沒有執行；合成負向隔離測試是拒絕跨角色存取與寫入的證據。

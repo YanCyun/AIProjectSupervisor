@@ -16,3 +16,15 @@
 | 完成確認 | SUPPORTED，CLI 退出狀態、`turn.completed`／`turn.failed` | SUPPORTED，CLI 退出狀態、已知匹配 `assistant.turn_end`。新 JSONL stdout 在此主機上的實測仍 UNKNOWN |
 
 [Codex 原生 Structured Outputs](https://developers.openai.com/cookbook/examples/codex/build_code_review_with_codex_sdk) · [Copilot CLI 程式化輸出](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference) · [Copilot 事件型別](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/streaming-events)
+
+## 獨立 Codex Reviewer
+
+同時使用 Codex Developer 和 Reviewer 時，角色憑證、HOME、XDG、呼叫工作目錄、上下文及 Task Policy 的兩項角色計數均分離。Reviewer 保持唯讀工作目錄、無工具、Bubblewrap 及原生 Schema，Envelope 相容分支只有 Copilot 使用。同一帳號可受同一個上游訂閱配額限制，角色分離不代表訂閱額度按角色分開。
+
+Reviewer 專用目錄已離線預備，尚無專用登入檔。需要實驗時請在 tmux 前景執行：
+
+```bash
+cd /mnt/HC_Volume_107742261/projects/AIProjectSupervisor && PYTHONDONTWRITEBYTECODE=1 python3 -m aiprojectsupervisor task login-role reviewer codex
+```
+
+從瀏覽器完成終端顯示的裝置登入，回到終端確認成功。保留各自的角色憑證，不在對話貼出一次性代碼。最低實機方案為一個明確授權的 Codex Reviewer 呼叫、零次新增 Developer，讀取已驗證固定 Candidate 與既有測試證據，獨立記錄回覆及模型用量。若以 Codex 替換 Copilot，必須另行授權對應的 Reviewer Policy 與 Task 預算。原 Copilot Task 沒有自動 Fallback。

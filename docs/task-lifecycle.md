@@ -17,3 +17,5 @@ SQLite 同時提交任務更新與 Audit Event。事件保存原因、時間、�
 ## 經授權延長期限
 
 已因 Wall Time 耗盡而阻擋的 Task，在沒有不明 in-flight 呼叫或取消時，操作者可用 `task extend-deadline <id> --seconds <1–3600> --reason "<授權原因>" --authorize` 加開期限。新窗口從授權生效時間起算。指令在同一筆 SQLite 交易追加原始、前一個和新期限、Task／Candidate／Policy 身分、原本的預算用量與阻擋轉移雜湊。Task 仍為 BLOCKED，接著需用 `task resume <id>` 驗證檢查點後恢復。Stage、歷史、Provider 呼叫數、原始預算及起始時間均保留。
+
+可用 `task extend-reviewer-budget <id> --reason "<授權原因>" --authorize` 追加一次 Copilot Reviewer 呼叫。僅接受已有候選、已確認上次 Reviewer 程序成功完成但結構遭拒、且舊 Reviewer 預算已用完的 Task。追加事件綁定同一 Task、Candidate 與 Policy，保留原始角色上限與計數，Developer 預算維持原值。若需要額外時間，另外追加期限事件。最後一次審查要求修正時保留 Finding 並停止，不消耗剩餘 Developer 預算。

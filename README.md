@@ -65,9 +65,9 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 
 在前景 shell 由專案根目錄執行 `PYTHONDONTWRITEBYTECODE=1 python3 -m aiprojectsupervisor copilot-login`。指令與 Adapter 共用 Volume 上的 Copilot 執行檔與隔離環境。請由使用者在瀏覽器完成 GitHub 裝置授權。 [資源隔離與登入交接](docs/resource-isolation.md)
 
-## V0.2 開發中
+## V0.2 使用方式
 
-使用 `python3 -m aiprojectsupervisor task --help` 查看工作流。V0.2 離線驗收已完成，正式 Release 仍取決於角色各自完成登入後的真實端對端驗收。
+使用 `python3 -m aiprojectsupervisor task --help` 查看工作流。V0.2（`v0.2.0`）已通過離線回歸及 Codex Developer／Copilot Reviewer 真實端對端驗收。
 
 1. 以受信任的 JSON Policy 指定 `repository`、完整 `baseline`、`project_id`、`title`、`requirements`、`acceptance_criteria`、`allowed_paths` 和 `tests`。測試至少有一項 required，指令使用 argv 陣列。
 2. 執行 `python3 -m aiprojectsupervisor task create --policy <file>`，然後用 Task ID 執行 `task preflight` 及 `task run`。
@@ -77,4 +77,4 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
 
 [Task 生命週期](docs/task-lifecycle.md) · [Rule Engine](docs/rule-engine.md) · [Worktree 與隔離](docs/worktree-isolation.md) · [安全邊界](docs/security-model.md) · [V0.2 驗收](docs/v0.2-acceptance.md)
 
-V0.2 已修復 Copilot CLI 註解格式誤判。原 Task 經明確授權延長後，沿用既有 Candidate 完成最後一次 Reviewer 推論。回覆格式仍未達結構驗收，Reviewer 呼叫預算用完，正式 Release Gate 尚未通過。 [Authentication](docs/authentication.md) · [V0.2 複驗結果](docs/v0.2-acceptance.md)
+原 Task 以既有 Candidate 完成最後一次 Copilot Reviewer 驗收。回傳 `APPROVE`、零項 Finding，Acceptance Gate 判定為 `ACCEPT`。 [Authentication](docs/authentication.md) · [V0.2 最終驗收](docs/v0.2-acceptance.md)
