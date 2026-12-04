@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from enum import StrEnum
+from pathlib import Path
+from uuid import uuid4
+
+
+class State(StrEnum):
+    CREATED = "CREATED"
+    PREFLIGHT = "PREFLIGHT"
+    DEVELOPING = "DEVELOPING"
+    DEVELOPED = "DEVELOPED"
+    VALIDATING = "VALIDATING"
+    REVIEWING = "REVIEWING"
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+    FIXING = "FIXING"
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+    BLOCKED = "BLOCKED"
+    INTERRUPTED = "INTERRUPTED"
+    CANCELLED = "CANCELLED"
+    FAILED = "FAILED"
+
+
+ACTIVE = frozenset({
+    State.PREFLIGHT, State.DEVELOPING, State.DEVELOPED, State.VALIDATING,
+    State.REVIEWING, State.CHANGES_REQUESTED, State.FIXING,
+})
+TRANSITIONS = {
+    State.CREATED: {State.PREFLIGHT, State.CANCELLED},
+    State.PREFLIGHT: {State.DEVELOPING},
+    State.DEVELOPING: {State.DEVELOPED},
+    State.DEVELOPED: {State.VALIDATING},
+    State.VALIDATING: {State.REVIEWING, State.CHANGES_REQUESTED},
+    State.REVIEWING: {State.ACCEPTED, State.CHANGES_REQUESTED},
+    State.CHANGES_REQUESTED: {State.FIXING},
+    State.FIXING: {State.DEVELOPED},
+    State.INTERRUPTED: {*ACTIVE, State.CANCELLED, State.BLOCKED},
+    State.ACCEPTED: {State.BLOCKED},
+}
+STOPS = {State.INTERRUPTED, State.CANCELLED, State.FAILED, State.BLOCKED, State.REJECTED}
+
+
+def canonical(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def fingerprint(value) -> str:
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+class EvidenceLimit(ValueError):
+    """The task has used its evidence budget."""
+
+
+class Store:
+    """Persist each state update and its audit event in the same transaction."""
+
+    def __init__(self, path: Path):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("invalid task store")
+        self.path = path
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    task TEXT NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL, timestamp REAL NOT NULL,
+                    data TEXT NOT NULL, digest TEXT NOT NULL,
+                    PRIMARY KEY (task, seq)
+                );
+            """)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA synchronous = FULL")
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def create(self, spec: dict, snapshot: dict) -> dict:
+        now = time.time()
+        task = {
+            "id": uuid4().hex, "rev": 0, "spec": spec, "snapshot": snapshot,
+            "policy_sha": fingerprint(snapshot), "state": State.CREATED,
+            "candidate": None, "attempt": 0, "invocations": {"developer": 0, "reviewer": 0},
+            "created_at": now, "updated_at": now, "started_at": None,
+        }
+        with self.connect() as db:
+            db.execute("INSERT INTO tasks(id,rev,data) VALUES(?,?,?)",
+                       (task["id"], 0, canonical(task)))
+            self._event(db, task, "transition", {"from": None, "to": State.CREATED, "reason": "created"})
+        return task
+
+    def get(self, task_id: str) -> dict:
+        with self.connect() as db:
+            row = db.execute("SELECT data,cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown task")
+        return {**json.loads(row["data"]), "cancel_requested": bool(row["cancel_requested"])}
+
+    def history(self, task_id: str) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT seq,kind,timestamp,data,digest FROM events WHERE task=? ORDER BY seq",
+                              (task_id,)).fetchall()
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def _event(self, db, task: dict, kind: str, data: dict) -> None:
+        db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",
+                   (task["id"], task["rev"], kind, time.time(), canonical(data), fingerprint(data)))
+
+    def save(self, task: dict, kind: str, event: dict, *, recovery=False, **changes) -> dict:
+        new = {**task, **changes, "rev": task["rev"] + 1, "updated_at": time.time()}
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not recovery:
+                used = db.execute("SELECT COALESCE(SUM(length(data)),0) FROM events WHERE task=?",
+                                  (task["id"],)).fetchone()[0]
+                if used + len(canonical(event)) > task["spec"]["budget"]["evidence_bytes"]:
+                    raise EvidenceLimit("evidence budget exhausted")
+            cursor = db.execute("UPDATE tasks SET rev=?,data=? WHERE id=? AND rev=?",
+                                (new["rev"], canonical(new), task["id"], task["rev"]))
+            if cursor.rowcount != 1:
+                raise RuntimeError("concurrent task update")
+            self._event(db, new, kind, event)
+        return new
+
+    def transition(self, task: dict, target: State, reason: str, **changes) -> dict:
+        previous = State(task["state"])
+        allowed = TRANSITIONS.get(previous, set())
+        if target not in allowed and not (previous in ACTIVE and target in STOPS):
+            raise ValueError(f"illegal transition {previous} → {target}")
+        return self.save(task, "transition", {"from": previous, "to": target, "reason": reason},
+                         recovery=target in STOPS, state=target, **changes)
+
+    def request_cancel(self, task_id: str) -> dict:
+        task = self.get(task_id)
+        if State(task["state"]) == State.CREATED:
+            return self.transition(task, State.CANCELLED, "operator cancelled")
+        if State(task["state"]) in ACTIVE | {State.INTERRUPTED}:
+            with self.connect() as db:
+                db.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (task_id,))
+            return self.get(task_id)
+        return task
