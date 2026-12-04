@@ -257,6 +257,26 @@ class VolumeTests(unittest.TestCase):
         self.assertIn("CAPABILITY_BLOCKED", result["stop_reason"])
         self.assertEqual(result["invocations"], {"developer": 0, "reviewer": 0})
 
+    def test_brokered_restart_preserves_pending_invocation_and_budget(self):
+        spec = {**self.spec(), "developer": "codex", "developer_mode": "BROKERED_AGENT"}
+        spec.pop("fixtures")
+        spec["budget"] = {"fix_rounds": 0, "developer": 1, "reviewer": 1}
+        task = self.supervisor.create(spec)
+        store = self.supervisor.store
+        task = store.transition(task, State.PREFLIGHT, "fixture preflight")
+        task = store.transition(task, State.DEVELOPING, "fixture developer")
+        task = store.save(task, "invocation", {"invocation_id": "simulated-process-loss"},
+                          pending="developer", invocations={"developer": 1, "reviewer": 0})
+        restarted = Supervisor(self.settings)
+        with patch.object(restarted, "invoke_selected", side_effect=AssertionError):
+            result = restarted.run(task["id"], resume=True)
+            again = restarted.run(task["id"], resume=True)
+        for record in (result, again):
+            self.assertEqual(record["state"], State.INTERRUPTED)
+            self.assertEqual(record["pending"], "developer")
+            self.assertEqual(record["invocations"], {"developer": 1, "reviewer": 0})
+        self.assertEqual(sum(event["kind"] == "invocation" for event in store.history(task["id"])), 1)
+
     def test_synthetic_tool_boundary_and_cleanup(self):
         runner = Runner(self.tmp, 4096)
         marker = self.tmp / "host-secret"

@@ -399,6 +399,13 @@ class Supervisor:
     def _run(self, task_id: str, *, resume=False) -> dict:
         task = self.status(task_id)
         state = State(task["state"])
+        if resume and task["spec"].get("developer_mode") == "BROKERED_AGENT" and task.get("pending"):
+            if state in ACTIVE:
+                return self.store.transition(task, State.INTERRUPTED,
+                                             "brokered invocation requires manual evidence reconciliation",
+                                             resume_state=state)
+            if state == State.INTERRUPTED:
+                return task
         retry_review = resume and state == State.BLOCKED and self.can_retry_review(task)
         deadline_recovery = (
             state == State.BLOCKED and resume and task.get("deadline_extension")
