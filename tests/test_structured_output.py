@@ -357,7 +357,10 @@ class ProviderCompatibilityE2E(unittest.TestCase):
             result, port.model = from_raw("copilot", "copilot", raw)
             return result
 
-        with patch.object(ProviderRole, "run", fake_provider):
+        with (
+            patch("aiprojectsupervisor.supervision.engine.auth_reason", return_value=None),
+            patch.object(ProviderRole, "run", fake_provider),
+        ):
             final = self.supervisor.run(task["id"], resume=True)
         self.assertEqual(final["state"], State.BLOCKED)
         self.assertEqual(final["decision"]["review"]["verdict"], "REQUEST_CHANGES")
