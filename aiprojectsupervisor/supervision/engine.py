@@ -43,9 +43,12 @@ RoleFactory = Callable[[dict, str, int], Role]
 
 
 class Supervisor:
-    def __init__(self, settings: Settings, factories: dict[str, RoleFactory] | None = None, *, synthetic_broker=None):
+    def __init__(self, settings: Settings, factories: dict[str, RoleFactory] | None = None, *, synthetic_broker=None, synthetic_egress=None):
         self.settings = settings
+        if synthetic_egress is not None and synthetic_broker is None:
+            raise ValueError("synthetic egress requires the trusted test transport")
         self.synthetic_broker = synthetic_broker
+        self.synthetic_egress = synthetic_egress
         self.global_policy = Path.home() / ".codex/AGENTS.md"
         self.settings.verify_volume(settings.root)
         settings.private_directory(settings.runtime)
@@ -344,9 +347,15 @@ class Supervisor:
                         raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
                     session = prepare(self.settings, task, binding, path, root,
                                       partial(self.guard, task["id"], deadline))
-                    result = port.run_brokered(request, capture, session, synthetic=self.synthetic_broker)
+                    result = port.run_brokered(request, capture, session, synthetic=self.synthetic_broker,
+                                               synthetic_egress=self.synthetic_egress)
                 else:
-                    result = port.run(request, capture)
+                    controlled = (binding if role == "reviewer" and spec.get("developer_mode") == "BROKERED_AGENT"
+                                  else None)
+                    result = port.run(request, capture, controlled_binding=controlled) if controlled else port.run(request, capture)
+                if port.egress_evidence is not None:
+                    task = self.store.save(task, "egress", {"invocation_id": binding["invocation_id"],
+                                                            **port.egress_evidence})
                 model = port.model
             else:
                 result = factory(task, role, invocation).run(request)

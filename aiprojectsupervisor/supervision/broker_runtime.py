@@ -38,3 +38,17 @@ def broker_provider_argv(settings, empty: Path, private_tmp: Path, endpoint: Pat
             raise PolicyViolation("invalid single-role credential mount")
         argv[-1:-1] = ["--ro-bind", str(auth), "/agent/vendor/auth.json"]
     return argv
+
+
+def with_egress(settings, wrapper, command, path):
+    from .egress import MOUNT
+
+    settings.verify_volume(path)
+    info = path.lstat()
+    if (path.resolve() != path or not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or path.parent.stat().st_mode & 0o077
+            or "--share-net" in wrapper):
+        raise PolicyViolation("invalid isolated egress mount")
+    relay = Path(__file__).with_name("egress_relay.py").resolve()
+    return ([*wrapper[:-1], "--ro-bind", str(path), MOUNT, "--ro-bind", str(relay), "/egress-relay.py", "--"],
+            ["/usr/bin/python3", "/egress-relay.py", *command])

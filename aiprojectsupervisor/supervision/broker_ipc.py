@@ -131,11 +131,13 @@ def endpoint_lease(directory):
         os.close(fd)
 
 
-def revoke_stale_endpoint(settings, directory):
+def revoke_stale_endpoint(settings, directory, *, socket_name="broker.sock"):
     """Revoke only a private socket managed by this lease protocol."""
     directory = settings.private_directory(directory)
+    if socket_name not in {"broker.sock", "egress.sock"}:
+        raise PolicyViolation("unsupported endpoint identity")
     lease = directory / "lease"
-    endpoint = directory / "broker.sock"
+    endpoint = directory / socket_name
     if not lease.is_file() or directory.stat().st_mode & 0o077:
         raise PolicyViolation("broker endpoint has no verifiable lease")
     with endpoint_lease(directory):

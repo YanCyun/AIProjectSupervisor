@@ -5,6 +5,12 @@ import os
 import signal
 import time
 import shutil
+import subprocess
+import ssl
+import threading
+import http.server
+import sys
+from contextlib import contextmanager
 
 from aiprojectsupervisor.settings import Settings
 from aiprojectsupervisor.supervision.broker_task import PIPELINE
@@ -21,14 +27,75 @@ def synthetic_transport(wrapped, command, env):
             ["/usr/bin/python3", "/fixture.py", "task", *command], env)
 
 
+@contextmanager
+def controlled_fixture(root):
+    sys.path.insert(0, str(ROOT / "tests/fixtures"))
+    try:
+        from codex_protocol import CALLS, Responses
+    finally:
+        sys.path.pop(0)
+    cert, key = root / "test-server.pem", root / "test-key.pem"
+    ca, ca_key = root / "test-ca.pem", root / "test-ca-key.pem"
+    csr, extensions = root / "test.csr", root / "test.ext"
+    extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                          "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:fixture.invalid\n")
+    for args in (
+        ["req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+         "-subj", "/CN=fixture-only-ca", "-keyout", str(ca_key), "-out", str(ca)],
+        ["req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=fixture.invalid",
+         "-keyout", str(key), "-out", str(csr)],
+        ["x509", "-req", "-days", "1", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+         "-set_serial", "1", "-extfile", str(extensions), "-out", str(cert)],
+    ):
+        subprocess.run(["/usr/bin/openssl", *args], env={"PATH": "/usr/bin:/bin"}, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=10)
+    class PersistentResponses(Responses):
+        protocol_version = "HTTP/1.1"
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PersistentResponses) as server:
+        server.observations = []
+        server.builtins = False
+        server.calls = CALLS
+        server.final = {"implementation_summary": "Fixture updated two files through the broker",
+                        "changed_files": ["aggregate.cpp", "adjustment.cpp"], "tests_executed": ["CTest"],
+                        "test_results": ["passed"], "known_limitations": [], "unresolved_issues": [],
+                        "candidate_commit": None, "completion_claim": True, "edits": []}
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+
+        def destination(host, port):
+            if (host, port) != ("fixture.invalid", 443):
+                raise ValueError("unauthorized test destination")
+            return "127.0.0.1", server.server_port
+
+        def transport(wrapped, command, env):
+            config = ('{name="fixture",base_url="https://fixture.invalid/v1",env_key="FIXTURE_AUTH",'
+                      'wire_api="responses",request_max_retries=0,stream_max_retries=0}')
+            argv = [*command[:-1], "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
+                    "-c", f"model_providers.fixture={config}", "-"]
+            return ([*wrapped[:-1], "--ro-bind", str(ca), "/fixture-ca.pem", "--"], argv,
+                    {**env, "FIXTURE_AUTH": "synthetic-fixture", "CODEX_CA_CERTIFICATE": "/fixture-ca.pem"})
+        try:
+            yield destination, transport, server
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 class BrokerTaskTests(TestCase):
     def test_synthetic_entrypoint_creates_valid_candidate_and_accepts(self):
         self.exercise(restart=False)
 
+    def test_controlled_egress_via_actual_codex_task(self):
+        self.exercise(restart=False, egress=True)
+
     def test_killed_supervisor_restarts_without_replay(self):
         self.exercise(restart=True)
 
-    def exercise(self, *, restart):
+    def exercise(self, *, restart, egress=False):
         CONFIG.verify_execution_storage()
         source = CONFIG.runtime / "workspaces/v03-cmake-acceptance-913ii3_z/synthetic"
         if not source.exists():
@@ -57,14 +124,26 @@ class BrokerTaskTests(TestCase):
                     "requirements": ["Return 42 with adjustment 2"], "acceptance_criteria": ["CTest passes"],
                     "allowed_paths": ["adjustment.cpp", "aggregate.cpp"], "forbidden_paths": ["required_test.cpp", "CMakeLists.txt"],
                     "allowed_operations": ["modify"], "developer": "codex", "reviewer": "mock",
-                    "developer_mode": "BROKERED_AGENT", "budget": {"fix_rounds": 0, "developer": 1, "reviewer": 1},
+                    "developer_mode": "BROKERED_AGENT", "budget": {"fix_rounds": 0, "developer": 1, "reviewer": 1, "provider_timeout": 150},
                     "tests": [PIPELINE], "fixtures": {"reviewer": [{"verdict": "APPROVE",
                                                                     "findings": []}]}}
             task = supervisor.create(spec)
             if restart:
                 self.interrupt(settings, supervisor, task, runtime)
                 return
-            task = supervisor.run(task["id"])
+            if egress:
+                with controlled_fixture(runtime) as (destination, transport, server):
+                    supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
+                    task = supervisor.run(task["id"])
+                    observed = len(server.observations)
+                self.assertEqual(observed, 12, task.get("stop_reason"))
+                result = next(e["data"] for e in supervisor.store.history(task["id"]) if e["kind"] == "egress")
+                tunneled = [c["host"] for c in result["connections"] if c["status"] == "tunneled"]
+                self.assertTrue(tunneled)
+                self.assertEqual(set(tunneled), {"fixture.invalid"})
+                self.assertFalse(any(runtime.glob("tasks/*/developer-invocation-1/egress/egress.sock")))
+            else:
+                task = supervisor.run(task["id"])
             history = supervisor.store.history(task["id"])
             self.assertEqual(task["state"], State.ACCEPTED, [(e["kind"], e["data"])
                                                              for e in history if e["kind"] not in {"raw_response"}][-9:])
@@ -80,7 +159,8 @@ class BrokerTaskTests(TestCase):
             if os.environ.get("AI_SUPERVISOR_CAPTURE_VERTICAL") == "1":
                 from aiprojectsupervisor.supervision.tasks import canonical
                 capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
-                with (capture / "synthetic-acceptance.json").open("xb") as stream:
+                name = "synthetic-egress-acceptance.json" if egress else "synthetic-acceptance.json"
+                with (capture / name).open("xb") as stream:
                     os.fchmod(stream.fileno(), 0o600)
                     stream.write(canonical({"candidate": task["candidate"], "decision": task["decision"],
                                             "pipeline": pipeline, "import": evidence, "history": history}))

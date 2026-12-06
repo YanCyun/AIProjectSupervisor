@@ -168,7 +168,11 @@ def recovery_snapshot(settings, folder, task, invocation):
     endpoint = root / "ipc"
     revoked = revoke_stale_endpoint(settings, endpoint) if (endpoint / "lease").exists() else False
     journal = root / "journal" / "tools.jsonl"
+    egress = root / "egress"
+    egress_revoked = (revoke_stale_endpoint(settings, egress, socket_name="egress.sock")
+                      if (egress / "lease").exists() else False)
     evidence = {"invocation": invocation["invocation_id"], "endpoint_revoked": revoked,
+                "egress_revoked": egress_revoked,
                 "tool_calls": None, "journal_state": "EVIDENCE_INCOMPLETE"}
     if journal.resolve() != journal or not journal.is_file() or journal.stat().st_size > 4 * 1024 * 1024:
         return evidence

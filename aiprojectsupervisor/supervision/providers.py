@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,7 +20,8 @@ from ..settings import Settings
 from .evidence import from_raw
 from .broker import ARGUMENTS
 from .broker_ipc import broker_endpoint
-from .broker_runtime import broker_provider_argv
+from .broker_runtime import broker_provider_argv, with_egress
+from .egress import CodexEgressPolicy, endpoint as egress_endpoint
 from .arena import check_provider_window
 from .policy import PolicyViolation
 from .responses import PROMPT_VERSION, ROLE_EXAMPLES, ROLE_SCHEMAS, SCHEMA_VERSION
@@ -180,12 +182,14 @@ class Transport:
     private: Path
     auth: Path
     provider_install: Path | None
+    egress_socket: Path | None = None
+    settings: Settings | None = None
 
     def run(self, argv: list[str], cwd: Path, env: dict[str, str], timeout: float, stdin: bytes = b""):
         inference = (
             self.auth.name == "auth.json" and "exec" in argv and "--help" not in argv
         ) or (self.auth.name == "config.json" and "--output-format=json" in argv and "--no-ask-user" in argv)
-        wrapped = sandbox_argv(self.workspace, self.runner.temporary, ".", network=inference)
+        wrapped = sandbox_argv(self.workspace, self.runner.temporary, ".", network=inference and self.egress_socket is None)
         args = [*wrapped[:-1], "--bind", str(self.private), "/agent",
                 "--ro-bind", str(self.auth), f"/agent/vendor/{self.auth.name}"]
         schema = self.private / "output-schema.json"
@@ -193,6 +197,11 @@ class Transport:
             args += ["--ro-bind", str(schema), "/agent/output-schema.json"]
         if self.provider_install is not None:
             args += ["--ro-bind", str(self.provider_install), "/provider"]
+        if inference and self.egress_socket is not None:
+            if self.settings is None:
+                raise PolicyViolation("missing controlled inference settings")
+            args, argv = with_egress(self.settings, [*args, "--"], argv, self.egress_socket)
+            return self.runner.run([*args, *argv], self.workspace, env, timeout, stdin)
         return self.runner.run([*args, "--", *argv], self.workspace, env, timeout, stdin)
 
 
@@ -273,8 +282,9 @@ class ProviderRole:
         self.root = root
         self.runner = runner
         self.model = None
+        self.egress_evidence = None
 
-    def run_brokered(self, request: Request, capture, session, *, synthetic=None) -> Result:
+    def run_brokered(self, request: Request, capture, session, *, synthetic=None, synthetic_egress=None) -> Result:
         check_provider_window()
         if self.provider != "codex" or self.role != "developer":
             raise PolicyViolation("unsupported brokered role")
@@ -302,9 +312,11 @@ class ProviderRole:
                "CODEX_HOME": "/agent/vendor", "CODEX_SQLITE_HOME": "/tmp/home", "XDG_CACHE_HOME": "/tmp/home"}
         adapter = BrokeredCodex(executable, runner, empty, env)
         prompt = provider_prompt(self.provider, self.role, request, brokered=True).encode()
-        with broker_endpoint(session, self.root / "ipc", request.timeout, require_mounted_peer=True) as (endpoint, errors):
-            wrapped = broker_provider_argv(self.settings, empty, tmp, endpoint,
-                                           inference_network=synthetic is None, auth=auth)
+        with ExitStack() as stack:
+            endpoint, errors = stack.enter_context(
+                broker_endpoint(session, self.root / "ipc", request.timeout, require_mounted_peer=True)
+            )
+            wrapped = broker_provider_argv(self.settings, empty, tmp, endpoint, inference_network=False, auth=auth)
             command = [executable, *adapter.invocation()]
             if synthetic is not None:
                 wrapped, command, env = synthetic(wrapped, command, env)
@@ -312,14 +324,37 @@ class ProviderRole:
                 version = runner.run([*wrapped, executable, "--version"], empty, env, 5)
                 if version.stdout.strip() != f"codex-cli {ADAPTERS[self.provider]}".encode():
                     return Result(self.provider, Status.UNAVAILABLE, error="UNSUPPORTED_CAPABILITY")
+                command[-1:-1] = ["-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"']
+            observations = None
+            if synthetic is None or synthetic_egress is not None:
+                policy = CodexEgressPolicy(session.binding["task"], session.binding["invocation"],
+                                            self.role, request.timeout)
+                socket, snapshot, observations = stack.enter_context(
+                    egress_endpoint(self.settings, self.root / "egress", policy, fixture=synthetic_egress)
+                )
+                wrapped, command = with_egress(self.settings, wrapped, command, socket)
             raw = runner.run([*wrapped, *command], empty, env, request.timeout, prompt)
             capture(raw, known)
+        if observations is not None:
+            self.egress_evidence = {"policy": snapshot, "connections": observations}
         if errors:
             raise PolicyViolation("broker transport did not close cleanly")
         result, self.model = from_raw(self.provider, "codex-brokered", raw)
         return result
 
-    def run(self, request: Request, capture) -> Result:
+    def run(self, request: Request, capture, *, controlled_binding=None) -> Result:
+        if controlled_binding is not None:
+            if self.provider != "codex" or self.role != "reviewer":
+                raise PolicyViolation("controlled proposal path requires the independent Codex reviewer")
+            policy = CodexEgressPolicy(controlled_binding["task_id"], controlled_binding["invocation_id"],
+                                       self.role, request.timeout)
+            with egress_endpoint(self.settings, self.root / "egress", policy) as (path, snapshot, observations):
+                result = self._run_proposal(request, capture, egress_socket=path)
+            self.egress_evidence = {"policy": snapshot, "connections": observations}
+            return result
+        return self._run_proposal(request, capture)
+
+    def _run_proposal(self, request: Request, capture, *, egress_socket=None) -> Result:
         check_provider_window()
         reason = auth_reason(self.settings, self.provider, self.role)
         if reason:
@@ -331,7 +366,7 @@ class ProviderRole:
         tmp = self.settings.private_directory(self.root / "tmp")
         runner = Runner(tmp, self.runner.output_limit, self.runner.check_resources)
         auth = role_auth_file(self.settings, self.provider, self.role)
-        transport = Transport(runner, empty, private, auth, install)
+        transport = Transport(runner, empty, private, auth, install, egress_socket, self.settings)
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/agent", "TMPDIR": "/tmp", "TMP": "/tmp",
             "TEMP": "/tmp", "XDG_CACHE_HOME": "/agent/cache", "XDG_CONFIG_HOME": "/agent/config",
