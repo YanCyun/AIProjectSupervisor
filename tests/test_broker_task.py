@@ -1,16 +1,19 @@
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 import tempfile
 import os
 import signal
+import select
 import time
 import shutil
 import subprocess
 import ssl
 import threading
 import http.server
+import socket
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from aiprojectsupervisor.settings import Settings
 from aiprojectsupervisor.supervision.broker_task import PIPELINE
@@ -85,6 +88,48 @@ def controlled_fixture(root):
             worker.join()
 
 
+@contextmanager
+def observe_inherited_descriptors(root):
+    from aiprojectsupervisor.process import Runner
+
+    with ExitStack() as stack:
+        files = [stack.enter_context((root / name).open("xb")) for name in
+                 ("private-fixture", "credential-fixture", "other-task-fixture", "database-fixture")]
+        sockets = [stack.enter_context(socket.socket(family)) for family in
+                   (socket.AF_UNIX, socket.AF_INET, socket.AF_UNIX)]
+        for fd in [*files, *sockets]:
+            os.set_inheritable(fd.fileno(), True)
+        forbidden = [os.readlink(f"/proc/self/fd/{fd.fileno()}") for fd in [*files, *sockets]]
+        original = Runner.run
+        observed = []
+
+        def run(runner, argv, cwd, env, timeout, stdin=b""):
+            if "/egress-relay.py" in argv or "/cmake/bin/cmake" in argv or "/cmake/bin/ctest" in argv:
+                boundary = argv.index("--") + 1
+                probe = """
+import os, sys
+for name in os.listdir('/proc/self/fd'):
+    try:
+        target = os.readlink('/proc/self/fd/' + name)
+    except FileNotFoundError:
+        continue
+    if target in FORBIDDEN:
+        raise SystemExit('unexpected inherited descriptor')
+os.execv(sys.argv[1], sys.argv[1:])
+""".replace("FORBIDDEN", repr(forbidden))
+                if "/egress-relay.py" in argv:
+                    observed.append("provider_relay")
+                elif str(cwd).endswith("/developer"):
+                    observed.append("independent_build")
+                else:
+                    observed.append("worker")
+                argv = [*argv[:boundary], "/usr/bin/python3", "-c", probe, *argv[boundary:]]
+            return original(runner, argv, cwd, env, timeout, stdin)
+
+        with patch.object(Runner, "run", run):
+            yield observed
+
+
 class BrokerTaskTests(TestCase):
     def test_synthetic_entrypoint_creates_valid_candidate_and_accepts(self):
         self.exercise(restart=False)
@@ -95,7 +140,22 @@ class BrokerTaskTests(TestCase):
     def test_killed_supervisor_restarts_without_replay(self):
         self.exercise(restart=True)
 
-    def exercise(self, *, restart, egress=False):
+    def test_import_crash_before_writes(self):
+        self.exercise(restart=False, import_cut=0)
+
+    def test_import_crash_after_first_write(self):
+        self.exercise(restart=False, import_cut=1)
+
+    def test_import_crash_after_last_write(self):
+        self.exercise(restart=False, import_cut=2)
+
+    def test_worker_build_crash_with_active_egress(self):
+        self.exercise(restart=False, build_cut="worker")
+
+    def test_independent_build_crash_after_egress_closed(self):
+        self.exercise(restart=False, build_cut="independent")
+
+    def exercise(self, *, restart, egress=False, import_cut=None, build_cut=None):
         CONFIG.verify_execution_storage()
         source = CONFIG.runtime / "workspaces/v03-cmake-acceptance-913ii3_z/synthetic"
         if not source.exists():
@@ -128,14 +188,22 @@ class BrokerTaskTests(TestCase):
                     "tests": [PIPELINE], "fixtures": {"reviewer": [{"verdict": "APPROVE",
                                                                     "findings": []}]}}
             task = supervisor.create(spec)
+            if build_cut is not None:
+                self.interrupt_build(settings, task, build_cut)
+                return
+            if import_cut is not None:
+                self.interrupt_import(settings, task, import_cut)
+                return
             if restart:
                 self.interrupt(settings, supervisor, task, runtime)
                 return
             if egress:
-                with controlled_fixture(runtime) as (destination, transport, server):
+                with controlled_fixture(runtime) as (destination, transport, server), \
+                        observe_inherited_descriptors(runtime) as descriptors:
                     supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
                     task = supervisor.run(task["id"])
                     observed = len(server.observations)
+                self.assertEqual(set(descriptors), {"provider_relay", "worker", "independent_build"})
                 self.assertEqual(observed, 12, task.get("stop_reason"))
                 result = next(e["data"] for e in supervisor.store.history(task["id"]) if e["kind"] == "egress")
                 tunneled = [c["host"] for c in result["connections"] if c["status"] == "tunneled"]
@@ -156,6 +224,26 @@ class BrokerTaskTests(TestCase):
             self.assertEqual([x["exit_code"] for x in pipeline["steps"]], [0, 0, 0])
             evidence = next(e["data"] for e in history if e["kind"] == "verified_import")
             self.assertEqual((evidence["tool_calls"], evidence["worker_runs"]), (11, 5))
+            from aiprojectsupervisor.supervision.codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION
+
+            raw = next(e["data"] for e in history if e["kind"] == "raw_response"
+                       and e["data"]["role"] == "developer")
+            self.assertEqual(raw["cli_version"], VERSION)
+            self.assertEqual(raw["runtime"], {"executable_sha256": EXECUTABLE_SHA256,
+                                              "package_sha256": PACKAGE_SHA256})
+            if egress and os.environ.get("AI_SUPERVISOR_CAPTURE_PINNED") == "1":
+                from aiprojectsupervisor.supervision.tasks import canonical
+
+                capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
+                with (capture / "synthetic-pinned-egress-fd-acceptance.json").open("xb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(canonical({
+                        "synthetic": True, "baseline": BASELINE, "candidate": task["candidate"],
+                        "decision": task["decision"], "pipeline": pipeline, "import": evidence,
+                        "runtime": raw["runtime"], "cli_version": raw["cli_version"],
+                        "policy_sha": raw["policy_sha"], "egress": result, "sse_requests": observed,
+                        "synthetic_fd_boundaries": sorted(set(descriptors)),
+                    }))
             if os.environ.get("AI_SUPERVISOR_CAPTURE_VERTICAL") == "1":
                 from aiprojectsupervisor.supervision.tasks import canonical
                 capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
@@ -197,4 +285,158 @@ class BrokerTaskTests(TestCase):
         self.assertEqual(recovery["journal_state"], "INTERRUPTED")
         self.assertGreaterEqual(recovery["tool_calls"], 1)
         self.assertTrue(recovery["endpoint_revoked"])
+        self.assertEqual(restored.run(task_id, resume=True)["state"], State.INTERRUPTED)
+
+    def interrupt_import(self, settings, task, cut):
+        from aiprojectsupervisor.supervision import engine
+
+        task_id = task["id"]
+        task_root = settings.runtime / "tasks" / task_id
+        worktree = task_root / "developer"
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            original_write = Path.write_bytes
+            changes = 0
+
+            def stop_here():
+                os.write(write_fd, b"ready")
+                signal.pause()
+
+            def observed_write(path, data):
+                nonlocal changes
+                result = original_write(path, data)
+                if path.parent == worktree:
+                    changes += 1
+                    if changes == cut:
+                        stop_here()
+                return result
+
+            def observed_import(path, edits, spec, verify_mount):
+                self.assertEqual(len(edits), 2)
+                if cut == 0:
+                    stop_here()
+                with patch.object(Path, "write_bytes", observed_write):
+                    return original_import(path, edits, spec, verify_mount)
+
+            original_import = engine.edits_apply
+            try:
+                with controlled_fixture(settings.runtime) as (destination, transport, _):
+                    supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
+                    with patch.object(engine, "edits_apply", observed_import):
+                        supervisor.run(task_id)
+            finally:
+                os._exit(99)
+        os.close(write_fd)
+        try:
+            self.assertTrue(select.select([read_fd], [], [], 90)[0], "import barrier was not reached")
+            self.assertEqual(os.read(read_fd, 5), b"ready")
+        finally:
+            os.close(read_fd)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        restored = Supervisor(settings, synthetic_broker=synthetic_transport)
+        invocation_root = task_root / "developer-invocation-1"
+        self.assertEqual(git(worktree, "rev-parse", "HEAD").decode().strip(), BASELINE)
+        changed = git(worktree, "diff", "--name-only", BASELINE).decode().splitlines()
+        self.assertEqual(changed, ["adjustment.cpp", "aggregate.cpp"][:cut])
+        before = git(worktree, "diff", BASELINE)
+        resumed = restored.run(task_id, resume=True)
+        self.assertEqual(resumed["state"], State.INTERRUPTED)
+        self.assertEqual(resumed["invocations"], {"developer": 1, "reviewer": 0})
+        self.assertIsNone(resumed["candidate"])
+        self.assertEqual(git(worktree, "diff", BASELINE), before)
+        self.assertFalse((invocation_root / "ipc/broker.sock").exists())
+        self.assertFalse((invocation_root / "egress/egress.sock").exists())
+        history = restored.store.history(task_id)
+        self.assertFalse(any(event["kind"] in {"candidate", "acceptance", "independent_pipeline"} for event in history))
+        verified = next(event["data"] for event in history if event["kind"] == "verified_import")
+        recovery = next(event["data"] for event in history if event["kind"] == "broker_recovery")
+        self.assertEqual(recovery["sha256"], verified["journal_sha"])
+        self.assertEqual(recovery["tool_calls"], verified["tool_calls"])
+
+    def interrupt_build(self, settings, task, stage):
+        from aiprojectsupervisor.supervision import broker, broker_task
+        from aiprojectsupervisor.supervision.tools import run_action
+
+        task_id = task["id"]
+        task_root = settings.runtime / "tasks" / task_id
+        root = task_root / "developer-invocation-1"
+        target = broker if stage == "worker" else broker_task
+
+        def pause_compiler(action, workspace, scratch, runner, runtime):
+            if "-S" in action["argv"]:
+                launcher = scratch / "fixture-launcher"
+                launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$$" > /tmp/active-build\nexec /usr/bin/sleep 120\n')
+                launcher.chmod(0o700)
+                action = {**action, "argv": [*action["argv"], "-DCMAKE_CXX_COMPILER_LAUNCHER=/tmp/fixture-launcher"]}
+            return run_action(action, workspace, scratch, runner, runtime)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with controlled_fixture(settings.runtime) as (destination, transport, _):
+                    supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
+                    with patch.object(target, "run_action", pause_compiler):
+                        supervisor.run(task_id)
+            finally:
+                os._exit(99)
+        observed = []
+        try:
+            end = time.monotonic() + 90
+            while time.monotonic() < end:
+                marker = next(task_root.rglob("active-build"), None)
+                if marker is not None and marker.read_text().strip().isdigit():
+                    inner_pid = marker.read_text().strip()
+                    tree = [pid]
+                    for parent in tree:
+                        for children in Path(f"/proc/{parent}/task").glob("*/children"):
+                            try:
+                                tree.extend(int(child) for child in children.read_text().split())
+                            except (FileNotFoundError, ProcessLookupError):
+                                pass
+                    commands = {}
+                    for child in tree[1:]:
+                        proc = Path(f"/proc/{child}")
+                        try:
+                            argv = (proc / "cmdline").read_bytes().split(b"\0")
+                            status = (proc / "status").read_text().splitlines()
+                        except (FileNotFoundError, ProcessLookupError):
+                            continue
+                        namespace = next(line.split()[-1] for line in status if line.startswith("NSpid:"))
+                        commands[child] = (argv, namespace)
+                    build = {child for child, (argv, _) in commands.items()
+                             if argv[0].endswith(b"/cmake") and b"--build" in argv}
+                    launcher = {child for child, (argv, ns) in commands.items()
+                                if ns == inner_pid and argv[0] == b"/usr/bin/sleep"}
+                    if build and launcher:
+                        observed = [os.pidfd_open(child) for child in build | launcher]
+                        break
+                time.sleep(0.03)
+            self.assertTrue(observed, "CMake and its active compiler launcher were not observed")
+            self.assertEqual((root / "egress/egress.sock").exists(), stage == "worker")
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            for child in observed:
+                try:
+                    self.assertTrue(select.select([child], [], [], 5)[0], "active build child survived Supervisor")
+                finally:
+                    os.close(child)
+        restored = Supervisor(settings, synthetic_broker=synthetic_transport)
+        resumed = restored.run(task_id, resume=True)
+        self.assertEqual(resumed["state"], State.INTERRUPTED)
+        self.assertEqual(resumed["invocations"], {"developer": 1, "reviewer": 0})
+        self.assertIsNone(resumed["candidate"])
+        self.assertFalse((root / "ipc/broker.sock").exists())
+        self.assertFalse((root / "egress/egress.sock").exists())
+        history = restored.store.history(task_id)
+        self.assertFalse(any(event["kind"] in {"candidate", "acceptance", "independent_pipeline"} for event in history))
+        evidence = next(event["data"] for event in history if event["kind"] == "broker_recovery")
+        self.assertGreater(evidence["tool_calls"], 0)
+        self.assertEqual(evidence["journal_state"], "INTERRUPTED" if stage == "worker" else "CLOSED")
+        if stage == "worker":
+            self.assertTrue(evidence["endpoint_revoked"])
+            self.assertTrue(evidence["egress_revoked"])
         self.assertEqual(restored.run(task_id, resume=True)["state"], State.INTERRUPTED)
