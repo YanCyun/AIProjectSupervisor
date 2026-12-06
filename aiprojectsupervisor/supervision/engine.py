@@ -24,6 +24,7 @@ from .policy import (
 from .evidence import Vault, analyze, from_raw, sha
 from .broker_task import PIPELINE, independent_pipeline, prepare, recovery_snapshot, verified_changes
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256
+from .final_gate import require_gate
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
@@ -196,10 +197,13 @@ class Supervisor:
         if task["spec"].get("developer_mode") == "NATIVE_AGENT":
             return [NATIVE_AGENT_BLOCK]
         if task["spec"].get("developer_mode") == "BROKERED_AGENT":
-            if self.synthetic_broker is None:
-                return [BROKERED_AGENT_BLOCK]
             spec = task["spec"]
-            if (spec["reviewer"] != "mock" or spec["routing"]["reviewer"]["providers"] != ["mock"]
+            if self.synthetic_broker is None:
+                try:
+                    require_gate(self.settings, task)
+                except SandboxUnavailable as exc:
+                    return [str(exc)]
+            elif (spec["reviewer"] != "mock" or spec["routing"]["reviewer"]["providers"] != ["mock"]
                     or spec["budget"]["fix_rounds"] != 0
                     or any(spec["budget"][role] != 1 for role in ("developer", "reviewer"))
                     or len(spec["tests"]) != 1 or any(spec["tests"][0].get(k) != v for k, v in PIPELINE.items())):
@@ -244,8 +248,6 @@ class Supervisor:
     def invoke(self, task: dict, role: str, path: Path, context: dict, deadline: float) -> tuple[dict, dict]:
         if task["spec"].get("developer_mode") == "NATIVE_AGENT":
             raise SandboxUnavailable(NATIVE_AGENT_BLOCK)
-        if task["spec"].get("developer_mode") == "BROKERED_AGENT" and self.synthetic_broker is None:
-            raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
         plan = task["spec"].get("routing", {}).get(role)
         if not plan:
             return self.invoke_selected(task, role, task["spec"][role], path, context, deadline)
@@ -306,9 +308,15 @@ class Supervisor:
                 raise BudgetExhausted("provider execution time exhausted")
         request = request_for(role, task, path, timeout, context)
         factory = self.factories.get(provider)
+        brokered_mode = spec.get("developer_mode") == "BROKERED_AGENT"
+        gate_sha = None
+        if brokered_mode and self.synthetic_broker is None:
+            if factory is not None or provider != "codex" or role not in {"developer", "reviewer"}:
+                raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
+            gate_sha = require_gate(self.settings, task)
         if factory is None:
             check_provider_window()
-        brokered = role == "developer" and spec.get("developer_mode") == "BROKERED_AGENT"
+        brokered = role == "developer" and brokered_mode
         prompt = request.prompt if factory else provider_prompt(provider, role, request, brokered=brokered)
         binding = {
             "task_id": task["id"], "invocation_id": uuid4().hex,
@@ -322,6 +330,8 @@ class Supervisor:
         }
         if factory is None and provider == "codex":
             binding["runtime"] = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
+        if gate_sha is not None:
+            binding["offline_gate_sha"] = gate_sha
         task = self.store.save(task, "invocation", binding, pending=role,
                                invocations={**task["invocations"], role: invocation})
         self.guard(task["id"], deadline)
@@ -346,8 +356,6 @@ class Supervisor:
                 local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
                 port = ProviderRole(self.settings, provider, role, root, local_runner)
                 if brokered:
-                    if self.synthetic_broker is None:
-                        raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
                     session = prepare(self.settings, task, binding, path, root,
                                       partial(self.guard, task["id"], deadline))
                     result = port.run_brokered(request, capture, session, synthetic=self.synthetic_broker,
@@ -405,7 +413,7 @@ class Supervisor:
                 raise PolicyViolation("brokered evidence wire format differs")
             edits, provenance = verified_changes(session, task, binding, path, raw.stdout)
             task = self.store.save(task, "verified_import", {**provenance, "invocation": binding["invocation_id"],
-                                                              "synthetic": True})
+                                                              "synthetic": self.synthetic_broker is not None})
             value = {**value, "edits": edits}
         return task, value
 
@@ -444,7 +452,7 @@ class Supervisor:
             if state in ACTIVE:
                 active = next((e["data"] for e in reversed(self.store.history(task_id))
                                if e["kind"] == "invocation" and e["data"].get("role") == task["pending"]), None)
-                if active and task["pending"] == "developer":
+                if active:
                     interrupted = recovery_snapshot(self.settings, self.base / task_id, task, active)
                     task = self.store.save(task, "broker_recovery", interrupted)
                 return self.store.transition(task, State.INTERRUPTED,
@@ -713,7 +721,7 @@ class Supervisor:
                 raise PolicyViolation("reviewer changed its worktree")
             decision = gate(task, task["rules"], task["tests"], review)
             if spec.get("developer_mode") == "BROKERED_AGENT":
-                decision["synthetic"] = True
+                decision["synthetic"] = self.synthetic_broker is not None
             decision["evidence_refs"] = [e["digest"] for e in self.store.history(task["id"])
                                          if e["kind"] in {"candidate", "validation", "raw_response", "response_analysis"} and e["data"].get("candidate") == task["candidate"]]
             decision["accepted_at"] = time.time() if decision["verdict"] == "ACCEPT" else None
