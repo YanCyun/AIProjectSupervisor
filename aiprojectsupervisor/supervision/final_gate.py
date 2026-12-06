@@ -20,6 +20,8 @@ REQUIRED_TEST = "92b139d743b9464ebe5fd442f002039b4926465d15661e2e183843654e70d7b
 STOP = datetime(2026, 12, 7, 7, tzinfo=TAIPEI).timestamp()
 CLEANUP_SECONDS = 300
 RUNTIME = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
+RETRY_POLICY = {"supervisor_retry": "disabled", "provider_transport_retry": "provider_managed_bounded",
+                "provider_fallback": "disabled", "operation_replay": "disabled"}
 REQUIRED_RESULTS = (
     "test_controlled_egress_via_actual_codex_task", "test_actual_codex_crash_revokes_egress_and_preserves_usage",
     "test_worker_build_crash_with_active_egress", "test_independent_build_crash_after_egress_closed",
@@ -33,7 +35,9 @@ REQUIRED_RESULTS = (
     "test_supervisor_crash_after_reservation_before_connect", "test_supervisor_crash_after_connect_before_outcome",
     "test_supervisor_crash_before_outcome_close_is_persisted",
     "test_actual_runtime_is_read_only_inside_sandbox", "test_pinned_runtime_ignores_path_and_global_drift",
-    "test_resource_and_volume_guard",
+    "test_resource_and_volume_guard", "test_transport_recovers_inside_one_cli_invocation",
+    "test_transport_timeout_does_not_restart_cli", "test_replayed_mutation_with_fresh_rpc_id_is_denied",
+    "test_tool_budget_cannot_reset_inside_session",
 )
 
 
@@ -65,10 +69,7 @@ def source_trees(root):
 
 
 def require_gate(settings, task, *, now=None):
-    verify_offline(settings, task, now=now)
-    # The locked built-in OpenAI provider rejects retry overrides. Synthetic
-    # custom-provider settings cannot attest the production transport.
-    raise SandboxUnavailable("CAPABILITY_BLOCKED: locked Codex OpenAI transport cannot disable built-in retries")
+    return verify_offline(settings, task, now=now)
 
 
 def verify_offline(settings, task, *, now=None):
@@ -109,6 +110,7 @@ def verify_offline(settings, task, *, now=None):
                     "required_test_sha": REQUIRED_TEST, "developer_mode": "BROKERED_AGENT",
                     "roles": {"developer": "codex", "reviewer": "codex"},
                     "source_trees": source_trees(settings.root), "runtime": RUNTIME, "cli_version": VERSION,
+                    "retry_policy": RETRY_POLICY,
                     "egress": {"hosts": ["chatgpt.com"], "port": 443, "attempts": 256, "connections": 32, "handlers": 8}}
         if any(binding[key] != value for key, value in expected.items()):
             raise ValueError("gate binding differs")
@@ -118,11 +120,13 @@ def verify_offline(settings, task, *, now=None):
             raise ValueError("required test fingerprint differs")
         logs = read_private(settings, base / "regression.log", 512 * 1024)
         mock = read_private(settings, base / "synthetic-acceptance.json", 512 * 1024)
-        if binding["regression_sha"] != sha(logs) or binding["synthetic_sha"] != sha(mock):
+        retry = read_private(settings, base / "retry-acceptance.json", 512 * 1024)
+        if (binding["regression_sha"] != sha(logs) or binding["synthetic_sha"] != sha(mock)
+                or binding["retry_sha"] != sha(retry)):
             raise ValueError("gate evidence fingerprint differs")
         tests = re.search(rb"(?m)^Ran (\d+) tests in [\d.]+s\n\nOK\n\Z", logs)
         passed = set(re.findall(rb"(?m)^(test_[a-zA-Z0-9_]+) \([^\n]+\) \.\.\. ok$", logs))
-        if (not tests or int(tests[1]) < 152 or len(passed) < 152
+        if (not tests or int(tests[1]) < 166 or len(passed) != int(tests[1])
                 or any(name.encode() not in passed for name in REQUIRED_RESULTS)):
             raise ValueError("complete offline regression evidence is missing")
         proof = json.loads(mock)
@@ -136,6 +140,14 @@ def verify_offline(settings, task, *, now=None):
                     "provider", "mcp_relay", "egress_relay", "worker", "independent_build",
                 }):
             raise ValueError("production mock evidence differs")
+        recovery = json.loads(retry)
+        if (recovery["retry_policy"] != RETRY_POLICY or recovery["runtime"] != RUNTIME
+                or recovery["cli_version"] != VERSION or recovery["baseline"] != BASELINE
+                or recovery["cli_starts"] != 1 or recovery["developer_invocations"] != 1
+                or recovery["http_failure"] != 1 or recovery["sse_disconnect"] != 1
+                or recovery["reconnect_notices"] != 1 or recovery["sse_requests"] != 12 or recovery["tool_calls"] != 11
+                or recovery["egress"]["state"] != "CLOSED" or recovery["egress"]["reserved"] < 2):
+            raise ValueError("bounded transport recovery evidence differs")
     except ResourceBlocked:
         raise
     except (OSError, ValueError, KeyError, TypeError) as exc:

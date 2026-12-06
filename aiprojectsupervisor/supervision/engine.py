@@ -24,7 +24,7 @@ from .policy import (
 from .evidence import Vault, analyze, from_raw, sha
 from .broker_task import PIPELINE, independent_pipeline, prepare, recovery_snapshot, verified_changes
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256
-from .final_gate import require_gate
+from .final_gate import RETRY_POLICY, require_gate
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
@@ -318,13 +318,16 @@ class Supervisor:
             check_provider_window()
         brokered = role == "developer" and brokered_mode
         prompt = request.prompt if factory else provider_prompt(provider, role, request, brokered=brokered)
+        wire = "mock" if factory else provider
+        if brokered_mode and factory is None:
+            wire = "codex-brokered" if brokered else "codex-controlled"
         binding = {
             "task_id": task["id"], "invocation_id": uuid4().hex,
             "role": role, "number": invocation, "provider": provider,
             "cli_version": None if factory else ADAPTERS[provider],
             "baseline": spec["baseline"], "candidate": task["candidate"], "policy_sha": task["policy_sha"],
             "context_sha": fingerprint(request.prompt), "prompt_sha": sha(prompt.encode()), "workspace": path.name,
-            "wire_format": "codex-brokered" if brokered else "mock" if factory else provider, "started_at": time.time(),
+            "wire_format": wire, "started_at": time.time(),
             "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA_VERSION,
             "decoder_version": DECODER_VERSION,
         }
@@ -332,6 +335,7 @@ class Supervisor:
             binding["runtime"] = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
         if gate_sha is not None:
             binding["offline_gate_sha"] = gate_sha
+            binding["retry_policy"] = RETRY_POLICY
         task = self.store.save(task, "invocation", binding, pending=role,
                                invocations={**task["invocations"], role: invocation})
         self.guard(task["id"], deadline)
@@ -564,7 +568,8 @@ class Supervisor:
 
     def can_retry_review(self, task: dict) -> bool:
         return (
-            self.store.completed_invalid_review(task)
+            task["spec"].get("developer_mode") != "BROKERED_AGENT"
+            and self.store.completed_invalid_review(task)
             and task["invocations"]["reviewer"] < self.store.invocation_limit(task, "reviewer")
         )
 

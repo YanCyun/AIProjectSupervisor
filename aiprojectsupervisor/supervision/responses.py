@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-DECODER_VERSION = "3"
+DECODER_VERSION = "4"
 SCHEMA_VERSION = "2"
 PROMPT_VERSION = "3"
 VERDICTS = ("APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE")
@@ -175,11 +175,22 @@ def one_message(messages: dict) -> Decoded:
     return item
 
 
-def codex_events(data: bytes, *, brokered=False) -> Decoded:
+def codex_reconnect_notice(event: dict) -> bool:
+    message = event.get("message")
+    if set(event) != {"type", "message"} or not isinstance(message, str) or len(message) > 1024:
+        return False
+    match = re.fullmatch(r"Reconnecting\.\.\. ([1-5])/([1-5]) "
+                         r"\(stream disconnected before completion: Transport error: [^\r\n]+\)", message)
+    return bool(match and int(match[1]) <= int(match[2]))
+
+
+def codex_events(data: bytes, *, brokered=False, controlled=False) -> Decoded:
     completed = False
     messages = {}
     for event in events(data):
         kind = event["type"]
+        if kind == "error" and controlled and not completed and codex_reconnect_notice(event):
+            continue
         if kind in {"turn.failed", "error"}:
             raise ResponseError(Failure.INCOMPLETE_STREAM)
         if kind == "turn.completed":
@@ -277,7 +288,9 @@ def decode(provider: str, data: bytes) -> Decoded:
     if provider == "codex":
         return codex_events(data)
     if provider == "codex-brokered":
-        return codex_events(data, brokered=True)
+        return codex_events(data, brokered=True, controlled=True)
+    if provider == "codex-controlled":
+        return codex_events(data, controlled=True)
     if provider == "copilot":
         return copilot_events(data)
     try:

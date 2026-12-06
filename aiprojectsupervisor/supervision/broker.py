@@ -72,6 +72,7 @@ class Broker:
         self.sequence = 0
         self.ready = 0
         self.request_ids = set()
+        self.side_effect_requests = set()
         self.failed = False
         self.endpoint_used = False
         self.evidence = evidence
@@ -125,6 +126,7 @@ class Broker:
 
     def call(self, request_id, name, args):
         if self.failed or self.sequence >= self.limit:
+            self.failed = True
             raise PolicyViolation("broker unavailable or call budget exhausted")
         self.sequence += 1
         identifier = str(self.sequence)
@@ -144,6 +146,14 @@ class Broker:
                 if not isinstance(value, str) or not value or len(value.encode()) > MAX_TEXT:
                     raise PolicyViolation("invalid argument size")
                 content_check(value.encode())
+            if name in BUILD or name in {"workspace_write", "workspace_apply_patch"}:
+                # A reissued model tool call can have a fresh MCP RPC ID. Edits
+                # are never repeated verbatim. Builds may run on a new tree.
+                operation = fingerprint([name, args, before if name in BUILD else None])
+                if operation in self.side_effect_requests:
+                    self.failed = True
+                    raise PolicyViolation("ambiguous replay of a side-effecting tool")
+                self.side_effect_requests.add(operation)
             data = self.execute(name, args, before)
             after = self.snapshot()
             if len(canonical(data)) > MAX_FRAME // 2:
@@ -262,7 +272,10 @@ def serve(session: Broker, incoming, outgoing):
             if type(raw_id) is not int or not 0 <= raw_id < 2**53:
                 return
             identifier = raw_id
-            if identifier in session.request_ids or len(session.request_ids) >= session.limit + 8:
+            if identifier in session.request_ids:
+                session.failed = True
+                return
+            if len(session.request_ids) >= session.limit + 8:
                 return
             session.request_ids.add(identifier)
             if method == "server/discover":

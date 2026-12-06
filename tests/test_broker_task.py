@@ -31,7 +31,7 @@ def synthetic_transport(wrapped, command, env):
 
 
 @contextmanager
-def controlled_fixture(root):
+def controlled_fixture(root, fault=None):
     sys.path.insert(0, str(ROOT / "tests/fixtures"))
     try:
         from codex_protocol import CALLS, Responses
@@ -56,6 +56,23 @@ def controlled_fixture(root):
         protocol_version = "HTTP/1.1"
 
         def respond(self):
+            index = len(self.server.observations)
+            failure = {0: "http_failure", 7: "sse_disconnect"}.get(index) if fault == "recover" else fault
+            if failure and failure not in self.server.faults:
+                self.rfile.read(int(self.headers["content-length"]))
+                self.server.faults.append(failure)
+                if failure == "timeout":
+                    self.server.release.wait(15)
+                    return
+                self.close_connection = True
+                self.send_response(503 if failure == "http_failure" else 200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", "0" if failure == "http_failure" else "128")
+                self.end_headers()
+                if failure == "sse_disconnect":
+                    self.wfile.write(b'data: {"type":"fixture-incomplete')
+                    self.wfile.flush()
+                return
             if getattr(self.server, "response_barrier", None):
                 arrived, release = self.server.response_barrier
                 arrived.set()
@@ -65,6 +82,8 @@ def controlled_fixture(root):
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PersistentResponses) as server:
         server.observations = []
+        server.faults = []
+        server.release = threading.Event()
         server.builtins = False
         server.calls = CALLS
         server.final = {"implementation_summary": "Fixture updated two files through the broker",
@@ -83,8 +102,9 @@ def controlled_fixture(root):
             return "127.0.0.1", server.server_port
 
         def transport(wrapped, command, env):
+            retries = 2 if fault else 0
             config = ('{name="fixture",base_url="https://fixture.invalid/v1",env_key="FIXTURE_AUTH",'
-                      'wire_api="responses",request_max_retries=0,stream_max_retries=0}')
+                      f'wire_api="responses",request_max_retries={retries},stream_max_retries={retries}' + '}')
             argv = [*command[:-1], "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
                     "-c", f"model_providers.fixture={config}", "-"]
             return ([*wrapped[:-1], "--ro-bind", str(ca), "/fixture-ca.pem", "--"], argv,
@@ -92,12 +112,13 @@ def controlled_fixture(root):
         try:
             yield destination, transport, server
         finally:
+            server.release.set()
             server.shutdown()
             worker.join()
 
 
 @contextmanager
-def observe_inherited_descriptors(root):
+def observe_inherited_descriptors(root, cli_starts=None):
     from aiprojectsupervisor.process import Runner
 
     with ExitStack() as stack:
@@ -133,6 +154,8 @@ os.execv(sys.argv[2], sys.argv[2:])
                 mounts = [*argv[:boundary], "--ro-bind", str(probe), "/fd-probe.py", "--"]
                 command = argv[boundary + 1:]
                 if provider:
+                    if cli_starts is not None:
+                        cli_starts.append(timeout)
                     index = command.index("/egress-relay.py") + 1
                     for offset, arg in enumerate(command):
                         if 'args=["/broker-bridge.py"]' in arg:
@@ -180,7 +203,13 @@ class BrokerTaskTests(TestCase):
     def test_actual_codex_crash_revokes_egress_and_preserves_usage(self):
         self.exercise(restart=False, provider_crash=True)
 
-    def exercise(self, *, restart, egress=False, import_cut=None, build_cut=None, provider_crash=False):
+    def test_transport_recovers_inside_one_cli_invocation(self):
+        self.exercise(restart=False, egress=True, fault="recover")
+
+    def test_transport_timeout_does_not_restart_cli(self):
+        self.exercise(restart=False, egress=True, fault="timeout")
+
+    def exercise(self, *, restart, egress=False, import_cut=None, build_cut=None, provider_crash=False, fault=None):
         CONFIG.verify_execution_storage()
         source = CONFIG.runtime / "workspaces/v03-cmake-acceptance-913ii3_z/synthetic"
         if not source.exists():
@@ -209,7 +238,7 @@ class BrokerTaskTests(TestCase):
                     "requirements": ["Return 42 with adjustment 2"], "acceptance_criteria": ["CTest passes"],
                     "allowed_paths": ["adjustment.cpp", "aggregate.cpp"], "forbidden_paths": ["required_test.cpp", "CMakeLists.txt"],
                     "allowed_operations": ["modify"], "developer": "codex", "reviewer": "mock",
-                    "developer_mode": "BROKERED_AGENT", "budget": {"fix_rounds": 0, "developer": 1, "reviewer": 1, "provider_timeout": 150},
+                    "developer_mode": "BROKERED_AGENT", "budget": {"fix_rounds": 0, "developer": 1, "reviewer": 1, "provider_timeout": 8 if fault == "timeout" else 150},
                     "tests": [PIPELINE], "fixtures": {"reviewer": [{"verdict": "APPROVE",
                                                                     "findings": []}]}}
             task = supervisor.create(spec)
@@ -226,11 +255,35 @@ class BrokerTaskTests(TestCase):
                 self.interrupt(settings, supervisor, task, runtime)
                 return
             if egress:
-                with controlled_fixture(runtime) as (destination, transport, server), \
-                        observe_inherited_descriptors(runtime) as descriptors:
+                cli_starts = []
+                with controlled_fixture(runtime, fault) as (destination, transport, server), \
+                        observe_inherited_descriptors(runtime, cli_starts) as descriptors:
                     supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
                     task = supervisor.run(task["id"])
                     observed = len(server.observations)
+                    faults = list(server.faults)
+                if fault == "timeout":
+                    self.assertEqual(faults, ["timeout"])
+                    self.assertEqual(cli_starts, [8])
+                    self.assertEqual(task["state"], State.BLOCKED)
+                    self.assertEqual(task["invocations"], {"developer": 1, "reviewer": 0})
+                    captures = [event["data"] for event in supervisor.store.history(task["id"])
+                                if event["kind"] == "raw_response"]
+                    self.assertEqual([capture["capture_status"] for capture in captures], ["timed_out"])
+                    self.assertFalse(any(runtime.glob("tasks/*/developer-invocation-1/egress/egress.sock")))
+                    self.assertFalse(any(runtime.glob("tasks/*/developer-invocation-1/ipc/broker.sock")))
+                    return
+                if fault == "recover" and task["state"] != State.ACCEPTED:
+                    import json
+                    from base64 import b64decode
+
+                    directory = runtime / "tasks" / task["id"] / "response-evidence"
+                    diagnostics = []
+                    for item in directory.glob("*.json"):
+                        raw = json.loads(item.read_bytes())
+                        output = [json.loads(line) for line in b64decode(raw["stdout"]).splitlines() if line]
+                        diagnostics.extend(event for event in output if event["type"] in {"error", "turn.failed"})
+                    self.fail((task.get("stop_reason"), observed, faults, diagnostics))
                 self.assertEqual(descriptors, {"provider", "mcp_relay", "egress_relay", "worker", "independent_build"})
                 self.assertEqual(observed, 12, task.get("stop_reason"))
                 result = next(e["data"] for e in supervisor.store.history(task["id"]) if e["kind"] == "egress")
@@ -262,11 +315,42 @@ class BrokerTaskTests(TestCase):
             self.assertEqual(raw["cli_version"], VERSION)
             self.assertEqual(raw["runtime"], {"executable_sha256": EXECUTABLE_SHA256,
                                               "package_sha256": PACKAGE_SHA256})
-            if egress and os.environ.get("AI_SUPERVISOR_CAPTURE_PINNED") == "1":
+            if fault == "recover":
+                from aiprojectsupervisor.supervision.final_gate import RETRY_POLICY
+                from aiprojectsupervisor.supervision.responses import codex_reconnect_notice, events
+                from aiprojectsupervisor.supervision.tasks import canonical
+
+                evidence_path = runtime / "tasks" / task["id"] / "response-evidence" / raw["file"]
+                from base64 import b64decode
+                import json
+                notices = sum(event["type"] == "error" and codex_reconnect_notice(event)
+                              for event in events(b64decode(json.loads(evidence_path.read_bytes())["stdout"])))
+                self.assertEqual(notices, 1)
+                self.assertEqual(faults, ["http_failure", "sse_disconnect"])
+                self.assertEqual(cli_starts, [150])
+                self.assertEqual(result["policy"]["seconds"], cli_starts[0])
+                self.assertEqual(result["usage"]["remaining_connections"] + result["usage"]["reserved"], 32)
+                self.assertEqual(result["usage"]["remaining_attempts"] + result["usage"]["attempts"], 256)
+                self.assertEqual(sum(event["kind"] == "invocation" and event["data"]["role"] == "developer"
+                                     for event in history), 1)
+                if os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1":
+                    capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
+                    with (capture / "synthetic-transport-retry-acceptance.json").open("xb") as stream:
+                        os.fchmod(stream.fileno(), 0o600)
+                        stream.write(canonical({
+                            "retry_policy": RETRY_POLICY, "baseline": BASELINE,
+                            "runtime": raw["runtime"], "cli_version": raw["cli_version"],
+                            "cli_starts": len(cli_starts), "developer_invocations": task["invocations"]["developer"],
+                            "http_failure": faults.count("http_failure"),
+                            "sse_disconnect": faults.count("sse_disconnect"), "sse_requests": observed,
+                            "reconnect_notices": notices,
+                            "tool_calls": evidence["tool_calls"], "egress": result["usage"],
+                        }))
+            if egress and fault is None and os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1":
                 from aiprojectsupervisor.supervision.tasks import canonical
 
                 capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
-                with (capture / "synthetic-durable-egress-acceptance.json").open("xb") as stream:
+                with (capture / "synthetic-revised-policy-acceptance.json").open("xb") as stream:
                     os.fchmod(stream.fileno(), 0o600)
                     stream.write(canonical({
                         "synthetic": True, "baseline": BASELINE, "candidate": task["candidate"],

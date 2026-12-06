@@ -293,3 +293,28 @@ add_test(NAME answer COMMAND check)
                         {"verdict": "APPROVE", "findings": []})
         self.assertEqual(decision["verdict"], "ACCEPT")
         self.assertEqual(git(source, "status", "--porcelain"), b"")
+
+    def test_replayed_mutation_with_fresh_rpc_id_is_denied(self):
+        target = self.workspace / "a.cpp"
+        target.write_text("return 1;")
+        broker = self.broker()
+        args = {"path": "a.cpp", "old": "return 1", "new": "return 1 + 1"}
+        replies = self.exchange(broker, self.request("initialize", 1),
+                                self.request("notifications/initialized"),
+                                self.request("tools/call", 2, name="workspace_apply_patch", arguments=args),
+                                self.request("tools/call", 3, name="workspace_apply_patch", arguments=args))
+        self.assertIn("result", replies[1])
+        self.assertIn("error", replies[2])
+        self.assertTrue(broker.failed)
+        self.assertEqual(target.read_text(), "return 1 + 1;")
+
+    def test_tool_budget_cannot_reset_inside_session(self):
+        self.policy["tool_call_limit"] = 1
+        target = self.workspace / "a.cpp"
+        target.write_text("before")
+        broker = self.broker()
+        broker.call(1, "workspace_list", {})
+        with self.assertRaisesRegex(PolicyViolation, "budget exhausted"):
+            broker.call(2, "workspace_write", {"path": "a.cpp", "text": "after"})
+        self.assertEqual(broker.sequence, 1)
+        self.assertEqual(target.read_text(), "before")

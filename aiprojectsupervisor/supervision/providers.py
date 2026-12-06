@@ -399,5 +399,6 @@ class ProviderRole:
         raw = transport.run([adapter.executable, *adapter.invocation()], empty, env,
                             request.timeout, prompt.encode())
         capture(raw, known)
-        result, self.model = from_raw(self.provider, self.provider, raw)
+        wire = "codex-controlled" if egress_socket is not None else self.provider
+        result, self.model = from_raw(self.provider, wire, raw)
         return result
