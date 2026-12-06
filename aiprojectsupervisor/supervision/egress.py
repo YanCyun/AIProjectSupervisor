@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .broker_ipc import endpoint_lease
+from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION
+from .egress_journal import JOURNAL, Journal
 from .policy import PolicyViolation
 from .tasks import fingerprint
 
@@ -31,6 +33,7 @@ class CodexEgressPolicy:
     role: str
     seconds: float
     connections: int = 32
+    task_policy_sha: str | None = None
 
     def __post_init__(self):
         if (not self.task or not self.invocation or self.role not in {"developer", "reviewer"}
@@ -41,7 +44,10 @@ class CodexEgressPolicy:
         return {"provider": "codex", "hosts": ["chatgpt.com"], "port": 443, "protocol": "HTTP CONNECT",
                 "dns": "resolve once, reject unsafe answers, dial validated numeric address",
                 "connect_timeout": 4, "seconds": self.seconds, "connections": self.connections, "attempts": self.connections * 8,
-                "task": self.task, "invocation": self.invocation, "role": self.role}
+                "task": self.task, "invocation": self.invocation, "role": self.role,
+                "task_policy_sha": self.task_policy_sha, "handlers": 8,
+                "runtime": {"version": VERSION, "executable_sha256": EXECUTABLE_SHA256,
+                            "package_sha256": PACKAGE_SHA256}}
 
 
 def authority(header: bytes) -> tuple[str, int]:
@@ -131,7 +137,7 @@ def tunnel(left, right, deadline, cancelled):
         while selector.get_map() and not cancelled.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return
+                return False
             for event, _ in selector.select(min(remaining, 0.1)):
                 data = event.fileobj.recv(16384)
                 if data:
@@ -142,6 +148,7 @@ def tunnel(left, right, deadline, cancelled):
                         event.data.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
+        return not selector.get_map()
 
 
 @contextmanager
@@ -158,13 +165,18 @@ def endpoint(settings, directory, policy, *, fixture=None):
     observations = []
     workers = []
     local = host_networks()
-    budget_lock = threading.Lock()
-    authorized = 0
 
-    def handle(peer):
-        nonlocal authorized
+    def record(kind, attempt=None, destination=None):
+        try:
+            return journal.record(kind, attempt, destination)
+        except OSError:
+            cancelled.set()
+            raise
+
+    def handle(peer, attempt):
+        reserved = established = False
+        target = None
         with peer:
-            established = False
             try:
                 peer.settimeout(4)
                 if not peer_mounted(peer, path):
@@ -173,14 +185,15 @@ def endpoint(settings, directory, policy, *, fixture=None):
                 if fixture is None:
                     if host not in snapshot["hosts"]:
                         raise PolicyViolation("destination not authorized")
-                    target = str(addresses(resolve(host), local)[0])
-                    destination = (target, port)
+                    destination = (str(addresses(resolve(host), local)[0]), port)
                 else:
                     destination = fixture(host, port)
-                with budget_lock:
-                    if authorized >= policy.connections:
-                        raise PolicyViolation("authorized connection budget exhausted")
-                    authorized += 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancelled.is_set():
+                    raise TimeoutError("session ended")
+                target = {"host": host, "port": port, "ip": destination[0]}
+                record("connection_reserved", attempt, target)
+                reserved = True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or cancelled.is_set():
                     raise TimeoutError("session ended")
@@ -190,11 +203,20 @@ def endpoint(settings, directory, policy, *, fixture=None):
                     upstream.connect(destination)
                     if upstream.getpeername()[0] != destination[0]:
                         raise PolicyViolation("dialed address differs")
-                    peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    record("connection_established", attempt, target)
                     established = True
+                    peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     observations.append({"host": host, "status": "tunneled", "policy_sha": digest})
-                    tunnel(peer, upstream, deadline, cancelled)
+                    completed = tunnel(peer, upstream, deadline, cancelled)
+                record("connection_closed" if completed else "connection_interrupted", attempt, target)
             except (OSError, ValueError, subprocess.SubprocessError):
+                if not journal.failed:
+                    outcome = ("connection_interrupted" if established or (reserved and cancelled.is_set())
+                               else "connection_failed" if reserved else "policy_rejected")
+                    try:
+                        record(outcome, attempt, target if reserved else None)
+                    except OSError:
+                        pass
                 if not cancelled.is_set():
                     observations.append({"status": "denied_or_interrupted", "policy_sha": digest})
                 if not established:
@@ -214,19 +236,30 @@ def endpoint(settings, directory, policy, *, fixture=None):
                     break
                 else:
                     return
-                workers[:] = [thread for thread in workers if thread.is_alive()]
-                if len(workers) >= 8:
+                try:
+                    attempt = record("attempt_reserved")
+                    workers[:] = [thread for thread in workers if thread.is_alive()]
+                    if len(workers) >= snapshot["handlers"]:
+                        record("policy_rejected", attempt)
+                        peer.close()
+                        continue
+                    thread = threading.Thread(target=handle, args=(peer, attempt))
+                    workers.append(thread)
+                    thread.start()
+                except OSError:
                     peer.close()
-                    continue
-                thread = threading.Thread(target=handle, args=(peer,))
-                workers.append(thread)
-                thread.start()
+                    return
         finally:
             listener.close()
 
-    with endpoint_lease(directory), socket.socket(socket.AF_UNIX) as listener:
+    with endpoint_lease(directory), os.fdopen(
+        os.open(directory / JOURNAL, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600), "wb"
+    ) as stream, socket.socket(socket.AF_UNIX) as listener:
+        journal = Journal(stream, snapshot)
+        record("session_started")
         fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            os.fsync(fd)
             listener.bind(f"/proc/self/fd/{fd}/egress.sock")
         finally:
             os.close(fd)
@@ -245,5 +278,8 @@ def endpoint(settings, directory, policy, *, fixture=None):
                 owner.join()
                 for thread in workers:
                     thread.join()
+                if journal.failed:
+                    raise PolicyViolation("egress accounting persistence failed")
+                record("session_closed")
         finally:
             path.unlink()

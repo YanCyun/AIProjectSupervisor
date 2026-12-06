@@ -55,6 +55,14 @@ def controlled_fixture(root):
     class PersistentResponses(Responses):
         protocol_version = "HTTP/1.1"
 
+        def respond(self):
+            if getattr(self.server, "response_barrier", None):
+                arrived, release = self.server.response_barrier
+                arrived.set()
+                if not release.wait(10):
+                    return
+            return super().respond()
+
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PersistentResponses) as server:
         server.observations = []
         server.builtins = False
@@ -101,33 +109,47 @@ def observe_inherited_descriptors(root):
             os.set_inheritable(fd.fileno(), True)
         forbidden = [os.readlink(f"/proc/self/fd/{fd.fileno()}") for fd in [*files, *sockets]]
         original = Runner.run
-        observed = []
-
-        def run(runner, argv, cwd, env, timeout, stdin=b""):
-            if "/egress-relay.py" in argv or "/cmake/bin/cmake" in argv or "/cmake/bin/ctest" in argv:
-                boundary = argv.index("--") + 1
-                probe = """
+        observed = set()
+        probe = root / "fd-probe.py"
+        probe.write_text("""
 import os, sys
+from pathlib import Path
+
 for name in os.listdir('/proc/self/fd'):
     try:
         target = os.readlink('/proc/self/fd/' + name)
     except FileNotFoundError:
         continue
-    if target in FORBIDDEN:
+    if target in FORBIDDEN or int(name) > 2:
         raise SystemExit('unexpected inherited descriptor')
-os.execv(sys.argv[1], sys.argv[1:])
-""".replace("FORBIDDEN", repr(forbidden))
-                if "/egress-relay.py" in argv:
-                    observed.append("provider_relay")
-                elif str(cwd).endswith("/developer"):
-                    observed.append("independent_build")
+Path('/tmp/fd-probe-' + sys.argv[1]).touch()
+os.execv(sys.argv[2], sys.argv[2:])
+""".replace("FORBIDDEN", repr(forbidden)))
+
+        def run(runner, argv, cwd, env, timeout, stdin=b""):
+            provider = "/egress-relay.py" in argv
+            if provider or "/cmake/bin/cmake" in argv or "/cmake/bin/ctest" in argv:
+                boundary = argv.index("--")
+                mounts = [*argv[:boundary], "--ro-bind", str(probe), "/fd-probe.py", "--"]
+                command = argv[boundary + 1:]
+                if provider:
+                    index = command.index("/egress-relay.py") + 1
+                    for offset, arg in enumerate(command):
+                        if 'args=["/broker-bridge.py"]' in arg:
+                            command[offset] = arg.replace(
+                                'args=["/broker-bridge.py"]',
+                                'args=["/fd-probe.py","mcp_relay","/usr/bin/python3","/broker-bridge.py"]',
+                            )
+                    command[index:index] = ["/usr/bin/python3", "/fd-probe.py", "provider"]
+                    name = "egress_relay"
                 else:
-                    observed.append("worker")
-                argv = [*argv[:boundary], "/usr/bin/python3", "-c", probe, *argv[boundary:]]
+                    name = "independent_build" if cwd.name == "developer" else "worker"
+                argv = [*mounts, "/usr/bin/python3", "/fd-probe.py", name, *command]
             return original(runner, argv, cwd, env, timeout, stdin)
 
         with patch.object(Runner, "run", run):
             yield observed
+        observed.update(path.name.removeprefix("fd-probe-") for path in root.rglob("fd-probe-*"))
 
 
 class BrokerTaskTests(TestCase):
@@ -155,7 +177,10 @@ class BrokerTaskTests(TestCase):
     def test_independent_build_crash_after_egress_closed(self):
         self.exercise(restart=False, build_cut="independent")
 
-    def exercise(self, *, restart, egress=False, import_cut=None, build_cut=None):
+    def test_actual_codex_crash_revokes_egress_and_preserves_usage(self):
+        self.exercise(restart=False, provider_crash=True)
+
+    def exercise(self, *, restart, egress=False, import_cut=None, build_cut=None, provider_crash=False):
         CONFIG.verify_execution_storage()
         source = CONFIG.runtime / "workspaces/v03-cmake-acceptance-913ii3_z/synthetic"
         if not source.exists():
@@ -188,6 +213,9 @@ class BrokerTaskTests(TestCase):
                     "tests": [PIPELINE], "fixtures": {"reviewer": [{"verdict": "APPROVE",
                                                                     "findings": []}]}}
             task = supervisor.create(spec)
+            if provider_crash:
+                self.interrupt_provider(settings, task)
+                return
             if build_cut is not None:
                 self.interrupt_build(settings, task, build_cut)
                 return
@@ -203,12 +231,15 @@ class BrokerTaskTests(TestCase):
                     supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
                     task = supervisor.run(task["id"])
                     observed = len(server.observations)
-                self.assertEqual(set(descriptors), {"provider_relay", "worker", "independent_build"})
+                self.assertEqual(descriptors, {"provider", "mcp_relay", "egress_relay", "worker", "independent_build"})
                 self.assertEqual(observed, 12, task.get("stop_reason"))
                 result = next(e["data"] for e in supervisor.store.history(task["id"]) if e["kind"] == "egress")
                 tunneled = [c["host"] for c in result["connections"] if c["status"] == "tunneled"]
                 self.assertTrue(tunneled)
                 self.assertEqual(set(tunneled), {"fixture.invalid"})
+                self.assertEqual(result["usage"]["state"], "CLOSED")
+                self.assertGreater(result["usage"]["established"], 0)
+                self.assertEqual(result["usage"]["unknown"], 0)
                 self.assertFalse(any(runtime.glob("tasks/*/developer-invocation-1/egress/egress.sock")))
             else:
                 task = supervisor.run(task["id"])
@@ -235,7 +266,7 @@ class BrokerTaskTests(TestCase):
                 from aiprojectsupervisor.supervision.tasks import canonical
 
                 capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
-                with (capture / "synthetic-pinned-egress-fd-acceptance.json").open("xb") as stream:
+                with (capture / "synthetic-durable-egress-acceptance.json").open("xb") as stream:
                     os.fchmod(stream.fileno(), 0o600)
                     stream.write(canonical({
                         "synthetic": True, "baseline": BASELINE, "candidate": task["candidate"],
@@ -436,7 +467,72 @@ class BrokerTaskTests(TestCase):
         evidence = next(event["data"] for event in history if event["kind"] == "broker_recovery")
         self.assertGreater(evidence["tool_calls"], 0)
         self.assertEqual(evidence["journal_state"], "INTERRUPTED" if stage == "worker" else "CLOSED")
+        usage = evidence["egress_usage"]
+        self.assertEqual(usage["state"], "INTERRUPTED" if stage == "worker" else "CLOSED")
+        self.assertGreater(usage["reserved"], 0)
+        self.assertGreater(usage["established"], 0)
+        self.assertEqual(usage["reserved"] + usage["remaining_connections"], 32)
+        self.assertEqual(usage["attempts"] + usage["remaining_attempts"], 256)
         if stage == "worker":
             self.assertTrue(evidence["endpoint_revoked"])
             self.assertTrue(evidence["egress_revoked"])
         self.assertEqual(restored.run(task_id, resume=True)["state"], State.INTERRUPTED)
+
+    def interrupt_provider(self, settings, task):
+        from aiprojectsupervisor.supervision.codex_runtime import SANDBOX_EXECUTABLE
+
+        task_id = task["id"]
+        root = settings.runtime / "tasks" / task_id / "developer-invocation-1"
+        with controlled_fixture(settings.runtime) as (destination, transport, server):
+            arrived, release = threading.Event(), threading.Event()
+            server.response_barrier = (arrived, release)
+            result = []
+
+            def run():
+                try:
+                    supervisor = Supervisor(settings, synthetic_broker=transport, synthetic_egress=destination)
+                    result.append(supervisor.run(task_id))
+                except BaseException as exc:
+                    result.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                self.assertTrue(arrived.wait(15), "actual CLI did not reach the TLS/SSE fixture")
+                identity = (root / "tmp").stat()
+                targets = []
+                for proc in Path("/proc").glob("[0-9]*"):
+                    try:
+                        executable = (proc / "cmdline").read_bytes().split(b"\0", 1)[0].decode()
+                        if executable != SANDBOX_EXECUTABLE:
+                            continue
+                        private = (proc / "root/tmp").stat()
+                        if (identity.st_dev, identity.st_ino) == (private.st_dev, private.st_ino):
+                            targets.append(int(proc.name))
+                    except (OSError, UnicodeError):
+                        continue
+                self.assertEqual(len(targets), 1)
+                fd = os.pidfd_open(targets[0])
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    self.assertTrue(select.select([fd], [], [], 5)[0])
+                finally:
+                    os.close(fd)
+            finally:
+                release.set()
+                thread.join(35)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(result), 1)
+            if isinstance(result[0], BaseException):
+                raise result[0]
+            self.assertNotEqual(result[0]["state"], State.ACCEPTED)
+            self.assertEqual(result[0]["invocations"], {"developer": 1, "reviewer": 0})
+            self.assertIsNone(result[0]["candidate"])
+        supervisor = Supervisor(settings, synthetic_broker=synthetic_transport)
+        evidence = supervisor.store.history(task_id)
+        self.assertFalse(any(event["kind"] in {"candidate", "acceptance", "independent_pipeline"} for event in evidence))
+        usage = next(event["data"]["usage"] for event in evidence if event["kind"] == "egress")
+        self.assertEqual((usage["state"], usage["reserved"], usage["established"]), ("CLOSED", 1, 1))
+        self.assertEqual(usage["remaining_connections"], 31)
+        self.assertFalse((root / "ipc/broker.sock").exists())
+        self.assertFalse((root / "egress/egress.sock").exists())

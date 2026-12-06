@@ -17,6 +17,7 @@ from ..agent import Request, Result, Status
 from ..process import Runner
 from ..settings import Settings
 from .evidence import from_raw
+from .egress_journal import JOURNAL, recover as recover_egress
 from .broker import ARGUMENTS
 from .broker_ipc import broker_endpoint
 from .codex_runtime import SANDBOX_EXECUTABLE, VERSION as CODEX_VERSION, pinned_install
@@ -328,7 +329,7 @@ class ProviderRole:
             observations = None
             if synthetic is None or synthetic_egress is not None:
                 policy = CodexEgressPolicy(session.binding["task"], session.binding["invocation"],
-                                            self.role, request.timeout)
+                                            self.role, request.timeout, task_policy_sha=session.binding["policy_sha"])
                 socket, snapshot, observations = stack.enter_context(
                     egress_endpoint(self.settings, self.root / "egress", policy, fixture=synthetic_egress)
                 )
@@ -336,7 +337,7 @@ class ProviderRole:
             raw = runner.run([*wrapped, *command], empty, env, request.timeout, prompt)
             capture(raw, known)
         if observations is not None:
-            self.egress_evidence = {"policy": snapshot, "connections": observations}
+            self.egress_evidence = self.completed_egress(snapshot, observations)
         if errors:
             raise PolicyViolation("broker transport did not close cleanly")
         result, self.model = from_raw(self.provider, "codex-brokered", raw)
@@ -347,12 +348,20 @@ class ProviderRole:
             if self.provider != "codex" or self.role != "reviewer":
                 raise PolicyViolation("controlled proposal path requires the independent Codex reviewer")
             policy = CodexEgressPolicy(controlled_binding["task_id"], controlled_binding["invocation_id"],
-                                       self.role, request.timeout)
+                                       self.role, request.timeout, task_policy_sha=controlled_binding["policy_sha"])
             with egress_endpoint(self.settings, self.root / "egress", policy) as (path, snapshot, observations):
                 result = self._run_proposal(request, capture, egress_socket=path)
-            self.egress_evidence = {"policy": snapshot, "connections": observations}
+            self.egress_evidence = self.completed_egress(snapshot, observations)
             return result
         return self._run_proposal(request, capture)
+
+    def completed_egress(self, snapshot, observations):
+        usage = recover_egress(self.settings, self.root / "egress" / JOURNAL, task=snapshot["task"],
+                               invocation=snapshot["invocation"], role=self.role,
+                               task_policy_sha=snapshot["task_policy_sha"], expected_policy=snapshot)
+        if usage["state"] != "CLOSED":
+            raise PolicyViolation("egress accounting is incomplete")
+        return {"policy": snapshot, "connections": observations, "usage": usage}
 
     def _run_proposal(self, request: Request, capture, *, egress_socket=None) -> Result:
         check_provider_window()

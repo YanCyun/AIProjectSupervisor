@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..agent import Status
 from .broker import BUILD, MAX_TEXT, Broker
+from .egress_journal import JOURNAL, recover as recover_egress
 from .broker_ipc import reconcile_journal, revoke_stale_endpoint
 from .policy import PolicyViolation, allow_operation, allow_path, content_check
 from .responses import events
@@ -163,8 +164,9 @@ def independent_pipeline(task, workspace, runner, guard, runtime, deadline):
 
 def recovery_snapshot(settings, folder, task, invocation):
     """Observe durable recovery state without reopening or retrying the invocation."""
-    number = task["invocations"]["developer"]
-    root = folder / f"developer-invocation-{number}"
+    role = invocation["role"]
+    number = task["invocations"][role]
+    root = folder / f"{role}-invocation-{number}"
     endpoint = root / "ipc"
     revoked = revoke_stale_endpoint(settings, endpoint) if (endpoint / "lease").exists() else False
     journal = root / "journal" / "tools.jsonl"
@@ -174,6 +176,10 @@ def recovery_snapshot(settings, folder, task, invocation):
     evidence = {"invocation": invocation["invocation_id"], "endpoint_revoked": revoked,
                 "egress_revoked": egress_revoked,
                 "tool_calls": None, "journal_state": "EVIDENCE_INCOMPLETE"}
+    if (egress / JOURNAL).exists():
+        evidence["egress_usage"] = recover_egress(settings, egress / JOURNAL, task=task["id"],
+                                                 invocation=invocation["invocation_id"], role=role,
+                                                 task_policy_sha=task["policy_sha"])
     if journal.resolve() != journal or not journal.is_file() or journal.stat().st_size > 4 * 1024 * 1024:
         return evidence
     settings.verify_volume(journal)
