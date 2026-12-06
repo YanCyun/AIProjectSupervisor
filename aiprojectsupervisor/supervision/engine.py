@@ -23,6 +23,7 @@ from .policy import (
 )
 from .evidence import Vault, analyze, from_raw, sha
 from .broker_task import PIPELINE, independent_pipeline, prepare, recovery_snapshot, verified_changes
+from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
@@ -319,6 +320,8 @@ class Supervisor:
             "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA_VERSION,
             "decoder_version": DECODER_VERSION,
         }
+        if factory is None and provider == "codex":
+            binding["runtime"] = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
         task = self.store.save(task, "invocation", binding, pending=role,
                                invocations={**task["invocations"], role: invocation})
         self.guard(task["id"], deadline)

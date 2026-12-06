@@ -3,7 +3,6 @@ import os
 import socket
 import signal
 import time
-import shutil
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -13,6 +12,7 @@ from aiprojectsupervisor.process import Runner
 from aiprojectsupervisor.supervision.broker import ARGUMENTS, Broker
 from aiprojectsupervisor.supervision.broker_ipc import broker_endpoint, reconcile_journal, revoke_stale_endpoint
 from aiprojectsupervisor.supervision.policy import PolicyViolation
+from aiprojectsupervisor.supervision.codex_runtime import pinned_install
 from aiprojectsupervisor.supervision.broker_runtime import broker_provider_argv
 from aiprojectsupervisor.supervision.tasks import fingerprint
 from aiprojectsupervisor.supervision.tools import cmake_distribution
@@ -25,7 +25,7 @@ BASELINE = "9e2c50a64a65bf93a7f82388611af770fc2f4597"
 class CodexProtocolTests(unittest.TestCase):
     def test_actual_cli_replays_fixture_over_private_ipc(self):
         source = CONFIG.runtime / "workspaces/v03-cmake-acceptance-913ii3_z/synthetic"
-        if not source.exists() or cmake_distribution(CONFIG.runtime) is None or not shutil.which("codex"):
+        if not source.exists() or cmake_distribution(CONFIG.runtime) is None:
             self.skipTest("local Codex, synthetic acceptance baseline or CMake unavailable")
         CONFIG.verify_execution_storage()
         base = CONFIG.private_directory(CONFIG.runtime / "workspaces")
@@ -51,7 +51,8 @@ class CodexProtocolTests(unittest.TestCase):
         auth.chmod(0o600)
         with broker_endpoint(broker, root / "ipc", 45, require_mounted_peer=True) as (endpoint, errors):
             argv = broker_provider_argv(CONFIG, empty, mock, endpoint, inference_network=False, auth=auth)
-            argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
+            argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py",
+                           "--ro-bind", str(pinned_install(CONFIG)), "/provider"]
             result = Runner(temporary, 65536, CONFIG.verify_execution_storage).run(
                 [*argv, "/usr/bin/python3", "/fixture.py"], empty, {"PATH": "/usr/bin:/bin", "CHECK_FIXTURE_AUTH": "1"}, 40)
         self.assertFalse(errors)
@@ -90,7 +91,7 @@ class CodexProtocolTests(unittest.TestCase):
 
 
     def test_builtin_tools_do_not_return_resources_or_request_interactive_approval(self):
-        if not shutil.which("codex"):
+        if not (ROOT / ".runtime/tools/codex/0.173.0").is_dir():
             self.skipTest("local Codex unavailable")
         base = CONFIG.private_directory(CONFIG.runtime / "workspaces")
         with tempfile.TemporaryDirectory(dir=base) as directory:
@@ -101,7 +102,8 @@ class CodexProtocolTests(unittest.TestCase):
             session = self.new_broker(root)
             with broker_endpoint(session, root / "ipc", 45, require_mounted_peer=True) as (endpoint, errors):
                 argv = broker_provider_argv(CONFIG, empty, mock, endpoint, inference_network=False)
-                argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py"]
+                argv[-1:-1] = ["--ro-bind", str(ROOT / "tests/fixtures/codex_protocol.py"), "/fixture.py",
+                           "--ro-bind", str(pinned_install(CONFIG)), "/provider"]
                 result = Runner(temporary, 65536, CONFIG.verify_execution_storage).run(
                     [*argv, "/usr/bin/python3", "/fixture.py", "builtins"], empty, {"PATH": "/usr/bin:/bin"}, 40)
             self.assertFalse(errors)

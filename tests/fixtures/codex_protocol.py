@@ -180,7 +180,7 @@ default_tools_approval_mode = "approve"
             Path("/tmp/schema.json").write_text(json.dumps(schema))
             env = {"PATH": "/usr/bin:/usr/local/bin:/bin", "HOME": str(home), "CODEX_HOME": str(home),
                    "TMPDIR": "/tmp", "FIXTURE_AUTH": "synthetic-fixture"}
-            cmd = ["/usr/local/bin/codex", "-a", "never", "exec", "--sandbox", "read-only",
+            cmd = ["/provider/vendor/x86_64-unknown-linux-musl/bin/codex", "-a", "never", "exec", "--sandbox", "read-only",
                    "--skip-git-repo-check", "--ephemeral", "--ignore-rules", "--json",
                    "--output-schema", "/tmp/schema.json"]
             for feature in ("shell_tool", "unified_exec", "goals", "multi_agent", "view_image"):

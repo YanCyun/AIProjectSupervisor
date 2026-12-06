@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from ..settings import Settings
 from .evidence import from_raw
 from .broker import ARGUMENTS
 from .broker_ipc import broker_endpoint
+from .codex_runtime import SANDBOX_EXECUTABLE, VERSION as CODEX_VERSION, pinned_install
 from .broker_runtime import broker_provider_argv, with_egress
 from .egress import CodexEgressPolicy, endpoint as egress_endpoint
 from .arena import check_provider_window
@@ -29,7 +29,7 @@ from .sandbox import SandboxUnavailable, sandbox_argv
 from .tasks import canonical
 
 
-ADAPTERS = {"codex": "0.173.0", "copilot": "1.0.120"}
+ADAPTERS = {"codex": CODEX_VERSION, "copilot": "1.0.120"}
 def provider_prompt(provider: str, role: str, request: Request, *, brokered=False) -> str:
     format_rule = (
         "Return exactly one JSON object matching the schema. No Markdown fences, preamble, "
@@ -206,12 +206,9 @@ class Transport:
 
 
 def executable_for(settings: Settings, provider: str) -> tuple[str, Path | None]:
-    target = settings.executable(provider)
     if provider == "codex":
-        path = shutil.which(target, path="/usr/local/bin:/usr/bin:/bin")
-        if not path or not Path(path).resolve().is_relative_to("/usr"):
-            raise SandboxUnavailable("Codex executable is outside the read-only system install")
-        return path, None
+        return SANDBOX_EXECUTABLE, pinned_install(settings)
+    target = settings.executable(provider)
     install = settings.runtime / "provider-cli"
     settings.verify_volume(install)
     cli = Path(target)
@@ -223,7 +220,9 @@ def executable_for(settings: Settings, provider: str) -> tuple[str, Path | None]
 def login_role(settings: Settings, provider: str, role: str) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("role authorization requires a foreground terminal")
-    executable, _ = executable_for(settings, provider)
+    executable, install = executable_for(settings, provider)
+    if provider == "codex" and install is not None:
+        executable = str(install / Path(executable).relative_to("/provider"))
     base = settings.private_directory(settings.runtime / "role-auth")
     role_dir = settings.private_directory(base / role)
     directory = settings.private_directory(role_dir / provider)
@@ -288,7 +287,7 @@ class ProviderRole:
         check_provider_window()
         if self.provider != "codex" or self.role != "developer":
             raise PolicyViolation("unsupported brokered role")
-        executable, _ = executable_for(self.settings, self.provider)
+        executable, install = executable_for(self.settings, self.provider)
         empty = self.settings.private_directory(self.root / "empty")
         tmp = self.settings.private_directory(self.root / "tmp")
         runner = Runner(tmp, self.runner.output_limit, self.runner.check_resources)
@@ -317,13 +316,14 @@ class ProviderRole:
                 broker_endpoint(session, self.root / "ipc", request.timeout, require_mounted_peer=True)
             )
             wrapped = broker_provider_argv(self.settings, empty, tmp, endpoint, inference_network=False, auth=auth)
+            wrapped[-1:-1] = ["--ro-bind", str(install), "/provider"]
+            version = runner.run([*wrapped, executable, "--version"], empty, env, 5)
+            if version.status != Status.SUCCEEDED or version.stdout.strip() != f"codex-cli {CODEX_VERSION}".encode():
+                return Result(self.provider, Status.UNAVAILABLE, error="UNSUPPORTED_CAPABILITY")
             command = [executable, *adapter.invocation()]
             if synthetic is not None:
                 wrapped, command, env = synthetic(wrapped, command, env)
             else:
-                version = runner.run([*wrapped, executable, "--version"], empty, env, 5)
-                if version.stdout.strip() != f"codex-cli {ADAPTERS[self.provider]}".encode():
-                    return Result(self.provider, Status.UNAVAILABLE, error="UNSUPPORTED_CAPABILITY")
                 command[-1:-1] = ["-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"']
             observations = None
             if synthetic is None or synthetic_egress is not None:

@@ -35,6 +35,8 @@ TMPDIR="$PWD/.runtime/tmp" npm_config_cache="$PWD/.runtime/npm" \
   npm install --prefix .runtime/provider-cli --no-audit --no-fund --save-exact @github/copilot@1.0.120
 ```
 
+Supervisor Task 的 Codex 角色使用 [專案唯讀 Runtime Lock](docs/v0.3-runtime-pinning.md)，固定 CLI 0.173.0，安裝缺失或指紋不符時停止。上面的 `probe`／`run` 是獨立的 V0.1 smoke 路徑。
+
 使用合成資料。提示詞經 stdin 傳入外部 Provider，Provider 回覆可能含敏感內容。監督器的 `.runtime/runs.jsonl` 只保存狀態、耗時、退出碼及時間。Copilot CLI 仍可能在自己的 Volume 目錄存放對話紀錄。
 
 ## 目錄結構
