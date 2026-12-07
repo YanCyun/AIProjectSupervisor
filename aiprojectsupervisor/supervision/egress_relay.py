@@ -1,26 +1,24 @@
 """Loopback proxy relay. Runs only inside the Provider sandbox."""
 import os
-import selectors
 import socket
 import subprocess
 import sys
 import threading
 
 
-def relay(client):
-    with client, socket.socket(socket.AF_UNIX) as upstream, selectors.DefaultSelector() as selector:
+if __package__:
+    from .transport_stream import forward
+else:
+    sys.dont_write_bytecode = True
+    from transport_stream import forward
+
+
+def relay(client, cancelled):
+    with client, socket.socket(socket.AF_UNIX) as upstream:
         try:
+            upstream.settimeout(4)
             upstream.connect("/egress.sock")
-            selector.register(client, selectors.EVENT_READ, upstream)
-            selector.register(upstream, selectors.EVENT_READ, client)
-            while selector.get_map():
-                for event, _ in selector.select():
-                    data = event.fileobj.recv(16384)
-                    if data:
-                        event.data.sendall(data)
-                    else:
-                        selector.unregister(event.fileobj)
-                        event.data.shutdown(socket.SHUT_WR)
+            forward(client, upstream, None, cancelled)
         except OSError:
             return
 
@@ -36,14 +34,17 @@ def main():
         env = {**os.environ, "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "ALL_PROXY": proxy,
                "NO_PROXY": "", "https_proxy": proxy, "http_proxy": proxy, "all_proxy": proxy, "no_proxy": ""}
         with subprocess.Popen(sys.argv[1:], env=env, close_fds=True) as process:
+            cancelled = threading.Event()
             try:
                 while process.poll() is None:
                     try:
                         client, _ = listener.accept()
                     except TimeoutError:
                         continue
-                    threading.Thread(target=relay, args=(client,), daemon=True).start()
+                    worker = threading.Thread(target=relay, args=(client, cancelled), daemon=True)
+                    worker.start()
             finally:
+                cancelled.set()
                 if process.poll() is None:
                     process.terminate()
             return process.returncode

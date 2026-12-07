@@ -91,6 +91,12 @@ print(json.dumps(statuses))
                 self.assertEqual(json.loads(result.stdout), ["403", "403", "403"])
             self.assertFalse(path.exists())
             self.assertEqual([x["status"] for x in observations], ["denied_or_interrupted"] * 4)
+            raw = (root / "egress/usage.jsonl").read_bytes()
+            self.assertNotIn(b"unauthorized.invalid", raw)
+            denied = [record["transport"] for line in raw.splitlines() if
+                      (record := json.loads(line)["record"])["kind"] == "policy_rejected"]
+            self.assertEqual([event["policy_denial_reason"] for event in denied],
+                             ["PEER_VALIDATION", "DESTINATION_POLICY", "CONNECT_HEADER", "CONNECT_HEADER"])
 
     def test_isolated_proxy_enforces_authorized_connection_and_entry_budgets(self):
         import json

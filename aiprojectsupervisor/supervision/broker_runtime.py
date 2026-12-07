@@ -50,5 +50,7 @@ def with_egress(settings, wrapper, command, path):
             or "--share-net" in wrapper):
         raise PolicyViolation("invalid isolated egress mount")
     relay = Path(__file__).with_name("egress_relay.py").resolve()
-    return ([*wrapper[:-1], "--ro-bind", str(path), MOUNT, "--ro-bind", str(relay), "/egress-relay.py", "--"],
+    stream = relay.with_name("transport_stream.py")
+    return ([*wrapper[:-1], "--ro-bind", str(path), MOUNT, "--ro-bind", str(relay), "/egress-relay.py",
+             "--ro-bind", str(stream), "/transport_stream.py", "--"],
             ["/usr/bin/python3", "/egress-relay.py", *command])

@@ -1,9 +1,9 @@
 """Invocation-scoped CONNECT egress. No host TCP listener."""
+import errno
 import ipaddress
 import json
 import os
 import re
-import selectors
 import socket
 import stat
 import struct
@@ -16,9 +16,10 @@ from pathlib import Path
 
 from .broker_ipc import endpoint_lease
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION
-from .egress_journal import JOURNAL, Journal
+from .egress_journal import JOURNAL, ConnectionBudgetExhausted, Journal
 from .policy import PolicyViolation
 from .tasks import fingerprint
+from .transport_stream import forward, stamp
 
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\Z")
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
@@ -98,22 +99,27 @@ def resolve(host):
 
 
 def read_header(peer, deadline):
-    line = bytearray()
-    trailing = b""
-    recorded_line = False
+    header = bytearray()
     for _ in range(8192):
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise TimeoutError("CONNECT deadline")
+        peer.settimeout(remaining)
         chunk = peer.recv(1)
         if not chunk:
             raise PolicyViolation("incomplete CONNECT")
-        trailing = (trailing + chunk)[-4:]
-        if not recorded_line:
-            line += chunk
-            recorded_line = trailing.endswith(b"\r\n")
-        if trailing == b"\r\n\r\n":
-            # Other headers are discarded, never interpreted or recorded.
-            return bytes(line) + b"\r\n"
+        header.extend(chunk)
+        if header.endswith(b"\r\n\r\n"):
+            lines = header[:-4].split(b"\r\n")
+            seen = set()
+            for line in lines[1:]:
+                name, separator, value = line.partition(b":")
+                name = bytes(name.lower())
+                if (not separator or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9a-z-]+", name)
+                        or name in seen or any(byte < 32 and byte != 9 or byte == 127 for byte in value)):
+                    raise PolicyViolation("invalid or duplicate CONNECT header")
+                seen.add(name)
+            return bytes(lines[0]) + b"\r\n\r\n"
     raise PolicyViolation("CONNECT header exceeds limit")
 
 
@@ -128,27 +134,6 @@ def peer_mounted(peer, path):
             mounted.st_dev, mounted.st_ino) == (source.st_dev, source.st_ino)
     except OSError:
         return False
-
-
-def tunnel(left, right, deadline, cancelled):
-    with selectors.DefaultSelector() as selector:
-        selector.register(left, selectors.EVENT_READ, right)
-        selector.register(right, selectors.EVENT_READ, left)
-        while selector.get_map() and not cancelled.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            for event, _ in selector.select(min(remaining, 0.1)):
-                data = event.fileobj.recv(16384)
-                if data:
-                    event.data.sendall(data)
-                else:
-                    selector.unregister(event.fileobj)
-                    try:
-                        event.data.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-        return not selector.get_map()
 
 
 @contextmanager
@@ -166,9 +151,10 @@ def endpoint(settings, directory, policy, *, fixture=None):
     workers = []
     local = host_networks()
 
-    def record(kind, attempt=None, destination=None):
+    def record(kind, attempt=None, destination=None, transport=None):
         try:
-            return journal.record(kind, attempt, destination)
+            return (journal.record(kind, attempt, destination) if transport is None
+                    else journal.record(kind, attempt, destination, transport=transport))
         except OSError:
             cancelled.set()
             raise
@@ -176,12 +162,16 @@ def endpoint(settings, directory, policy, *, fixture=None):
     def handle(peer, attempt):
         reserved = established = False
         target = None
+        phase = "peer_validation"
+        detail = {"schema": 1, "attempt_id": attempt, "reservation_id": None, "tunnel_id": None}
         with peer:
             try:
                 peer.settimeout(4)
                 if not peer_mounted(peer, path):
                     raise PolicyViolation("unauthorized peer")
+                phase = "connect_header"
                 host, port = authority(read_header(peer, min(deadline, time.monotonic() + 4)))
+                phase = "destination_policy"
                 if fixture is None:
                     if host not in snapshot["hosts"]:
                         raise PolicyViolation("destination not authorized")
@@ -192,29 +182,65 @@ def endpoint(settings, directory, policy, *, fixture=None):
                 if remaining <= 0 or cancelled.is_set():
                     raise TimeoutError("session ended")
                 target = {"host": host, "port": port, "ip": destination[0]}
+                phase = "reservation"
                 record("connection_reserved", attempt, target)
                 reserved = True
+                detail.update(reservation_id=attempt, reservation_timestamp=stamp(), policy_decision="ALLOW")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or cancelled.is_set():
                     raise TimeoutError("session ended")
                 family = socket.AF_INET6 if ipaddress.ip_address(destination[0]).version == 6 else socket.AF_INET
                 with socket.socket(family, socket.SOCK_STREAM) as upstream:
                     upstream.settimeout(min(remaining, 4))
-                    upstream.connect(destination)
+                    phase = "tcp_connect"
+                    detail["tcp_connect_start"] = stamp()
+                    try:
+                        upstream.connect(destination)
+                    finally:
+                        detail["tcp_connect_end"] = stamp()
+                    phase = "peer_address_verification"
                     if upstream.getpeername()[0] != destination[0]:
                         raise PolicyViolation("dialed address differs")
                     record("connection_established", attempt, target)
                     established = True
+                    detail["tunnel_id"] = attempt
+                    phase = "connect_response"
+                    peer.settimeout(max(0.001, min(4, deadline - time.monotonic())))
                     peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    detail["connect_response_timestamp"] = stamp()
                     observations.append({"host": host, "status": "tunneled", "policy_sha": digest})
-                    completed = tunnel(peer, upstream, deadline, cancelled)
-                record("connection_closed" if completed else "connection_interrupted", attempt, target)
-            except (OSError, ValueError, subprocess.SubprocessError):
+                    phase = "relay"
+                    detail.update(forward(peer, upstream, deadline, cancelled))
+                completed = detail["close_reason"] == "BIDIRECTIONAL_EOF"
+                outcome = "connection_closed" if completed else "connection_interrupted"
+                record(outcome, attempt, target, finalize(detail, outcome))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if not journal.failed:
                     outcome = ("connection_interrupted" if established or (reserved and cancelled.is_set())
                                else "connection_failed" if reserved else "policy_rejected")
                     try:
-                        record(outcome, attempt, target if reserved else None)
+                        if cancelled.is_set():
+                            reason = "SUPERVISOR_CANCELLED"
+                        elif time.monotonic() >= deadline:
+                            reason = "INVOCATION_DEADLINE"
+                        elif isinstance(exc, TimeoutError):
+                            reason = {"tcp_connect": "CONNECT_TIMEOUT", "connect_header": "READ_TIMEOUT",
+                                      "connect_response": "WRITE_TIMEOUT"}.get(phase, "UNKNOWN")
+                        elif isinstance(exc, OSError) and exc.errno == errno.ECONNRESET:
+                            reason = "UPSTREAM_RESET" if phase == "tcp_connect" else "CLIENT_RESET"
+                        elif isinstance(exc, OSError) and exc.errno == errno.EPIPE:
+                            reason = "BROKEN_PIPE"
+                        elif isinstance(exc, PolicyViolation):
+                            reason = "POLICY_DENIED"
+                        else:
+                            reason = "RELAY_INTERNAL_ERROR"
+                        detail.update(close_reason=reason, error_stage=phase,
+                                      errno=exc.errno if isinstance(exc, OSError) else None)
+                        if reason == "POLICY_DENIED":
+                            detail["policy_denial_reason"] = (
+                                "CONNECTION_BUDGET" if isinstance(exc, ConnectionBudgetExhausted) else phase.upper()
+                            )
+                        record(outcome, attempt, target if reserved else None, finalize(detail, outcome))
                     except OSError:
                         pass
                 if not cancelled.is_set():
@@ -224,6 +250,16 @@ def endpoint(settings, directory, policy, *, fixture=None):
                         peer.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                     except OSError:
                         pass
+
+    def finalize(detail, outcome):
+        end = stamp()
+        connected = detail.get("tcp_connect_end") if detail.get("tunnel_id") else None
+        return {**detail, "ended": end, "tunnel_lifetime_ns": (
+                    end["monotonic_ns"] - connected["monotonic_ns"] if connected else None
+                ), "accounting_status": outcome,
+                "deadline_status": "EXPIRED" if time.monotonic() >= deadline else "ACTIVE",
+                "lease_status": "HELD", "cancelled": cancelled.is_set(),
+                "policy_decision": detail.get("policy_decision", "DENY" if outcome == "policy_rejected" else "UNKNOWN")}
 
     def serve(listener):
         try:
@@ -240,7 +276,10 @@ def endpoint(settings, directory, policy, *, fixture=None):
                     attempt = record("attempt_reserved")
                     workers[:] = [thread for thread in workers if thread.is_alive()]
                     if len(workers) >= snapshot["handlers"]:
-                        record("policy_rejected", attempt)
+                        record("policy_rejected", attempt, transport=finalize({
+                            "schema": 1, "attempt_id": attempt, "close_reason": "POLICY_DENIED",
+                            "policy_denial_reason": "HANDLER_BUDGET",
+                        }, "policy_rejected"))
                         peer.close()
                         continue
                     thread = threading.Thread(target=handle, args=(peer, attempt))

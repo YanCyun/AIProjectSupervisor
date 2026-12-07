@@ -16,6 +16,10 @@ JOURNAL = "usage.jsonl"
 MAX_BYTES = 2 * 1024 * 1024
 
 
+class ConnectionBudgetExhausted(PolicyViolation):
+    """The durable connection reservation limit is already reached."""
+
+
 class Usage:
     def __init__(self, policy):
         self.policy = policy
@@ -41,7 +45,7 @@ class Usage:
                 self.attempts[attempt] = ("rejected", None)
             elif kind == "connection_reserved" and state == "pending":
                 if self.reserved >= self.policy["connections"]:
-                    raise PolicyViolation("authorized connection budget exhausted")
+                    raise ConnectionBudgetExhausted("authorized connection budget exhausted")
                 if not isinstance(destination, dict) or set(destination) != {"host", "port", "ip"}:
                     raise PolicyViolation("invalid egress destination binding")
                 if not isinstance(destination["host"], str) or destination["port"] != self.policy["port"]:
@@ -89,7 +93,7 @@ class Journal:
         self.sequence = 0
         self.failed = False
 
-    def record(self, kind, attempt=None, destination=None):
+    def record(self, kind, attempt=None, destination=None, *, transport=None):
         with self.lock:
             if self.failed:
                 raise OSError("egress journal unavailable")
@@ -99,6 +103,8 @@ class Journal:
             record = {"binding": self.binding, "sequence": self.sequence + 1, "previous": self.previous,
                       "time": time.time(), "kind": kind, "attempt": attempt, "destination": destination,
                       "budget": self.usage.budget()}
+            if transport is not None:
+                record["transport"] = transport
             digest = fingerprint(record)
             try:
                 self.stream.write(canonical({"record": record, "sha256": digest}) + b"\n")
@@ -154,6 +160,7 @@ def recover(settings, path, *, task, invocation, role, task_policy_sha, expected
             previous = digest
         return {"state": "CLOSED" if usage.closed else "INTERRUPTED",
                 "sha256": hashlib.sha256(raw).hexdigest(),
-                "session": binding["session"], "policy_sha": binding["policy_sha"], **usage.summary()}
+                "session": binding["session"], "policy_sha": binding["policy_sha"],
+                "incomplete_transport_attempts": sorted(usage.pending()), **usage.summary()}
     except (OSError, ValueError, KeyError, TypeError):
         return {"state": "EVIDENCE_INCOMPLETE"}

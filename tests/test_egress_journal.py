@@ -53,11 +53,11 @@ class DurableEgressTests(unittest.TestCase):
             address = upstream.getsockname()
             original = Journal.record
 
-            def fail(journal, kind, attempt=None, destination=None):
+            def fail(journal, kind, attempt=None, destination=None, **kwargs):
                 if kind == "connection_reserved":
                     with patch("aiprojectsupervisor.supervision.egress_journal.os.fsync", side_effect=OSError):
-                        return original(journal, kind, attempt, destination)
-                return original(journal, kind, attempt, destination)
+                        return original(journal, kind, attempt, destination, **kwargs)
+                return original(journal, kind, attempt, destination, **kwargs)
 
             with patch.object(Journal, "record", fail), self.assertRaisesRegex(ValueError, "persistence failed"):
                 with endpoint(CONFIG, self.folder, self.policy, fixture=lambda *_: address) as (path, _, _):
@@ -108,11 +108,11 @@ with socket.socket(socket.AF_UNIX) as sock:
                 upstream.close()
                 original = Journal.record
 
-                def barrier(journal, kind, attempt=None, destination=None):
+                def barrier(journal, kind, attempt=None, destination=None, **kwargs):
                     if kind == cut and cut != "connection_reserved":
                         os.write(writer, b"C")
                         threading.Event().wait()
-                    result = original(journal, kind, attempt, destination)
+                    result = original(journal, kind, attempt, destination, **kwargs)
                     if kind == cut:
                         os.write(writer, b"C")
                         threading.Event().wait()
@@ -155,6 +155,8 @@ with socket.socket(socket.AF_UNIX) as sock:
             self.assertEqual((state["attempts"], state["reserved"], state["completed"]), (1, 1, 0))
             self.assertEqual((state["established"], state["unknown"]), (expected_established, expected_unknown))
             self.assertEqual(state["remaining_connections"], 31)
+            if state["state"] == "INTERRUPTED":
+                self.assertEqual(state["incomplete_transport_attempts"], [1])
             self.assertTrue(revoke_stale_endpoint(CONFIG, self.folder, socket_name="egress.sock"))
             self.assertFalse(path.exists())
             with self.assertRaises(FileExistsError):
