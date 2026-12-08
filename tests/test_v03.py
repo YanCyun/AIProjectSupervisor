@@ -109,7 +109,7 @@ class VolumeTests(unittest.TestCase):
         (self.src / "demo.py").write_text("print(1)\n")
         git(self.src, "add", ".")
         git(self.src, "commit", "-qm", "synthetic baseline")
-        FixtureAuthorization(self, self.settings)
+        self.authorization = FixtureAuthorization(self, self.settings)
         self.supervisor = Supervisor(self.settings)
         self.supervisor.global_policy = home / "missing-policy"
         self.tmp = self.settings.private_directory(home / "tmp")
@@ -252,6 +252,7 @@ class VolumeTests(unittest.TestCase):
                 self.supervisor.create({**spec, "tool_call_limit": invalid_limit})
         task = self.supervisor.create(spec)
         self.assertEqual(task["spec"]["tool_call_limit"], 40)
+        self.authorization.grant(task, "provider")
         with patch.object(self.supervisor, "invoke_selected", side_effect=AssertionError):
             result = self.supervisor.run(task["id"])
         self.assertEqual(result["state"], State.BLOCKED)

@@ -14,6 +14,9 @@ from aiprojectsupervisor.supervision.providers import (
     role_auth_file,
 )
 
+from aiprojectsupervisor.supervision.tasks import fingerprint
+from fixture_authorization import FixtureAuthorization
+
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Settings.load(ROOT / "supervisor.toml", ROOT)
 COPILOT_CONFIG = b'// CLI-managed file\n/* local account */\n{"loggedInUsers":[{"fixture":true}]}\n'
@@ -102,6 +105,9 @@ class RoleAuthTests(unittest.TestCase):
 
     def test_interrupted_login_never_verifies_success(self):
         self.write(COPILOT_CONFIG)
+        scope = "login:copilot:reviewer"
+        FixtureAuthorization(self, self.settings).grant(
+            {"id": scope, "policy_sha": fingerprint({"scope": scope})}, "provider_login")
         with (
             patch("sys.stdin.isatty", return_value=True),
             patch("sys.stdout.isatty", return_value=True),

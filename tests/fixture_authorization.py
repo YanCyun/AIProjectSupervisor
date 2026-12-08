@@ -38,15 +38,15 @@ class FixtureAuthorization:
         case.enterContext(patch.object(Supervisor, "create", create_fixture))
 
     def grant(self, task, operation):
-        if operation not in {"heavy", "provider"}:
+        if operation not in {"heavy", "provider", "provider_login"}:
             raise ValueError("unsupported fixture operation")
-        if operation == "provider" and Path("/proc/self/ns/net").stat() == Path("/proc/1/ns/net").stat():
+        if operation != "heavy" and Path("/proc/self/ns/net").stat() == Path("/proc/1/ns/net").stat():
             raise ValueError("synthetic Provider grants require a separate network namespace")
         now = datetime.now(timezone.utc)
         record = {"authorization_id": self.test_id, "task_scope": task["id"],
                   "operation": operation, "policy_sha": task["policy_sha"],
                   "status": "AUTHORIZED", "revoked": False, "timezone": "UTC",
-                  "valid_from": now.isoformat(), "valid_until": (now + timedelta(minutes=30)).isoformat(),
+                  "valid_from": now.isoformat(), "valid_until": (now + timedelta(minutes=70)).isoformat(),
                   "classification": "SYNTHETIC_OFFLINE_FIXTURE"}
         path = self.directory / arena.authorization_filename(task["id"], operation)
         path.touch(mode=0o600, exist_ok=False)
