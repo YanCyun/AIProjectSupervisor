@@ -12,6 +12,7 @@ from aiprojectsupervisor.supervision.sandbox import gate
 from aiprojectsupervisor.supervision.providers import ProposalCodex, ProposalCopilot, auth_reason, login_role
 from aiprojectsupervisor.supervision.tasks import Cancelled, State, fingerprint
 from aiprojectsupervisor.supervision.worktrees import check_diff, git
+from fixture_authorization import FixtureAuthorization
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Settings.load(ROOT / "supervisor.toml", ROOT)
@@ -48,6 +49,7 @@ class V02Tests(unittest.TestCase):
         cls.sources = cls.settings.private_directory(cls.root / "workspaces")
 
     def setUp(self):
+        FixtureAuthorization(self, self.settings)
         self.supervisor = Supervisor(self.settings)
         self.supervisor.global_policy = self.root / "missing-global-policy"
         self.source = Path(tempfile.mkdtemp(dir=self.sources))

@@ -25,6 +25,7 @@ from aiprojectsupervisor.supervision.roles import FixtureRole
 from aiprojectsupervisor.supervision.tasks import State, Store, fingerprint
 from aiprojectsupervisor.supervision.tools import run_plan, tool_plan
 from aiprojectsupervisor.supervision.worktrees import edits_apply, git
+from fixture_authorization import FixtureAuthorization
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Settings.load(ROOT / "supervisor.toml", ROOT)
@@ -108,6 +109,7 @@ class VolumeTests(unittest.TestCase):
         (self.src / "demo.py").write_text("print(1)\n")
         git(self.src, "add", ".")
         git(self.src, "commit", "-qm", "synthetic baseline")
+        FixtureAuthorization(self, self.settings)
         self.supervisor = Supervisor(self.settings)
         self.supervisor.global_policy = home / "missing-policy"
         self.tmp = self.settings.private_directory(home / "tmp")

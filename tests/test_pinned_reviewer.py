@@ -18,6 +18,7 @@ from aiprojectsupervisor.supervision.tasks import Store
 from aiprojectsupervisor.supervision.worktrees import git
 from test_broker import CONFIG
 from test_broker_task import controlled_fixture
+from fixture_authorization import FixtureAuthorization
 
 
 def fake_auth(label):
@@ -52,7 +53,6 @@ class PinnedReviewerTests(unittest.TestCase):
             marker.write_text("unchanged candidate")
             runner = Runner(settings.private_directory(root / "runner"), settings.output_limit,
                             settings.verify_execution_storage)
-            role = providers.ProviderRole(settings, "codex", "reviewer", settings.private_directory(root / "reviewer"), runner)
             git(candidate, "init", "--template=", "-q")
             git(candidate, "add", "candidate.txt")
             git(candidate, "commit", "-qm", "Synthetic reviewer candidate")
@@ -61,6 +61,10 @@ class PinnedReviewerTests(unittest.TestCase):
             store = Store(root / "reviewer-evidence.sqlite")
             task = store.create({"baseline": revision, "reviewer": "codex",
                                  "budget": {"evidence_bytes": 1 << 20}}, {"synthetic": True})
+            FixtureAuthorization(self, settings).grant(task, "provider")
+            role = providers.ProviderRole(settings, "codex", "reviewer",
+                                          settings.private_directory(root / "reviewer"), runner,
+                                          task_scope=(task["id"], task["policy_sha"]))
             binding = {"task_id": task["id"], "invocation_id": uuid4().hex, "role": "reviewer",
                        "provider": "codex", "baseline": revision, "candidate": revision,
                        "policy_sha": task["policy_sha"], "wire_format": "codex", "cli_version": VERSION,

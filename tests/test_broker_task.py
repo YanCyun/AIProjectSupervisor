@@ -21,6 +21,7 @@ from aiprojectsupervisor.supervision.engine import Supervisor
 from aiprojectsupervisor.supervision.tasks import State
 from aiprojectsupervisor.supervision.worktrees import git
 from test_broker import CONFIG, ROOT
+from fixture_authorization import FixtureAuthorization
 
 BASELINE = "9e2c50a64a65bf93a7f82388611af770fc2f4597"
 
@@ -232,6 +233,7 @@ class BrokerTaskTests(TestCase):
             git(repo, "init", "--template=", "-q")
             git(repo, "fetch", "--no-tags", str(source), BASELINE)
             git(repo, "checkout", "--detach", BASELINE)
+            authorization = FixtureAuthorization(self, settings)
             supervisor = Supervisor(settings, synthetic_broker=synthetic_transport)
             spec = {"project_id": "brokered-fixture", "title": "Synthetic C++ brokered acceptance",
                     "repository": str(repo), "baseline": BASELINE,
@@ -242,6 +244,7 @@ class BrokerTaskTests(TestCase):
                     "tests": [PIPELINE], "fixtures": {"reviewer": [{"verdict": "APPROVE",
                                                                     "findings": []}]}}
             task = supervisor.create(spec)
+            authorization.grant(task, "provider")
             if provider_crash:
                 self.interrupt_provider(settings, task)
                 return
@@ -315,6 +318,8 @@ class BrokerTaskTests(TestCase):
             self.assertEqual(raw["cli_version"], VERSION)
             self.assertEqual(raw["runtime"], {"executable_sha256": EXECUTABLE_SHA256,
                                               "package_sha256": PACKAGE_SHA256})
+            requested_capture = os.environ.get("AI_SUPERVISOR_OFFLINE_CAPTURE_DIR")
+            capture = CONFIG.private_directory(Path(requested_capture)) if requested_capture else None
             if fault == "recover":
                 from aiprojectsupervisor.supervision.final_gate import RETRY_POLICY
                 from aiprojectsupervisor.supervision.responses import codex_reconnect_notice, events
@@ -333,9 +338,9 @@ class BrokerTaskTests(TestCase):
                 self.assertEqual(result["usage"]["remaining_attempts"] + result["usage"]["attempts"], 256)
                 self.assertEqual(sum(event["kind"] == "invocation" and event["data"]["role"] == "developer"
                                      for event in history), 1)
-                if os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1":
-                    capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
-                    with (capture / "synthetic-transport-retry-acceptance.json").open("xb") as stream:
+                if capture or os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1":
+                    output = capture or CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
+                    with (output / "synthetic-transport-retry-acceptance.json").open("xb") as stream:
                         os.fchmod(stream.fileno(), 0o600)
                         stream.write(canonical({
                             "retry_policy": RETRY_POLICY, "baseline": BASELINE,
@@ -346,11 +351,11 @@ class BrokerTaskTests(TestCase):
                             "reconnect_notices": notices,
                             "tool_calls": evidence["tool_calls"], "egress": result["usage"],
                         }))
-            if egress and fault is None and os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1":
+            if egress and fault is None and (capture or os.environ.get("AI_SUPERVISOR_CAPTURE_RETRY") == "1"):
                 from aiprojectsupervisor.supervision.tasks import canonical
 
-                capture = CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
-                with (capture / "synthetic-revised-policy-acceptance.json").open("xb") as stream:
+                output = capture or CONFIG.private_directory(CONFIG.runtime / "workspaces" / "vertical-slice")
+                with (output / "synthetic-revised-policy-acceptance.json").open("xb") as stream:
                     os.fchmod(stream.fileno(), 0o600)
                     stream.write(canonical({
                         "synthetic": True, "baseline": BASELINE, "candidate": task["candidate"],

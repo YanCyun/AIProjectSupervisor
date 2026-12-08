@@ -16,6 +16,7 @@ from aiprojectsupervisor.supervision.roles import RoleFailure, review_response
 from aiprojectsupervisor.supervision.sandbox import gate
 from aiprojectsupervisor.supervision.tasks import State
 from aiprojectsupervisor.supervision.worktrees import git
+from fixture_authorization import FixtureAuthorization
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = Settings.load(ROOT / "supervisor.toml", ROOT)
@@ -206,6 +207,7 @@ class ProviderCompatibilityE2E(unittest.TestCase):
         (self.src / "demo.py").write_text("print(1)\n")
         git(self.src, "add", ".")
         git(self.src, "commit", "-qm", "synthetic baseline")
+        self.authorization = FixtureAuthorization(self, self.settings)
         self.supervisor = Supervisor(self.settings)
         self.supervisor.global_policy = home / "missing-policy"
         self.spec = {
@@ -223,6 +225,7 @@ class ProviderCompatibilityE2E(unittest.TestCase):
 
     def run_fixture(self, data, status=Status.SUCCEEDED, code=0, *, old_decoder=False):
         task = self.supervisor.create(self.spec)
+        self.authorization.grant(task, "provider")
 
         def fake_provider(port, request, capture):
             raw = ProcessResult(status, .01, code, data)
