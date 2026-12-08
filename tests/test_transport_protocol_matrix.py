@@ -37,8 +37,11 @@ class TLSStreamMatrixTests(unittest.TestCase):
             peer.settimeout(4)
             self.addCleanup(peer.close)
         self.terminal = []
-        relay = threading.Thread(target=lambda: self.terminal.append(
-            forward(ingress, upstream, time.monotonic() + 8, self.cancel)), daemon=True)
+        def relay_bytes():
+            with ingress, upstream:
+                self.terminal.append(forward(ingress, upstream, time.monotonic() + 8, self.cancel))
+
+        relay = threading.Thread(target=relay_bytes, daemon=True)
 
         def respond():
             try:
@@ -60,6 +63,7 @@ class TLSStreamMatrixTests(unittest.TestCase):
         with context.wrap_socket(client, server_hostname=hostname, do_handshake_on_connect=False) as tls:
             with self.assertRaises(ssl.SSLCertVerificationError) as error:
                 tls.do_handshake()
+        self.cancel.set()
         origin.join(5)
         self.assertFalse(origin.is_alive())
         self.assertIsInstance(self.errors.get_nowait(), ssl.SSLError)
