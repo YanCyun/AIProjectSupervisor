@@ -7,6 +7,7 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..settings import ResourceBlocked
 from .arena import check_provider_window
 from .broker_task import PIPELINE
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION, pinned_install

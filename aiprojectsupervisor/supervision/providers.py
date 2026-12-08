@@ -219,10 +219,10 @@ def executable_for(settings: Settings, provider: str) -> tuple[str, Path | None]
 
 
 def login_role(settings: Settings, provider: str, role: str) -> int:
-    scope = f"login:{provider}:{role}"
-    check_provider_window(settings, scope, "provider_login", fingerprint({"scope": scope}))
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("role authorization requires a foreground terminal")
+    scope = f"login:{provider}:{role}"
+    check_provider_window(settings, scope, "provider_login", fingerprint({"scope": scope}))
     executable, install = executable_for(settings, provider)
     if provider == "codex" and install is not None:
         executable = str(install / Path(executable).relative_to("/provider"))
