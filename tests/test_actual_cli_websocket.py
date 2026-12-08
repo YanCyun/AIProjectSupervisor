@@ -4,11 +4,14 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import struct
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import test_broker_task as broker_task
+from test_broker import CONFIG
 
 
 class Buffer:
@@ -125,16 +128,17 @@ class WebSocketSuccess(unittest.TestCase):
                     return wrapper, [*args[:-1], "--enable", "responses_websockets_v2", args[-1]], environment
 
                 with patch.object(server.RequestHandlerClass, "do_GET", websocket):
-                    try:
-                        yield destination, select_transport, server
-                    finally:
-                        print("upgrades", len(upgrades), "WSS responses", len(turns), "total", len(server.observations),
-                              "errors", errors, flush=True)
+                    yield destination, select_transport, server
+                self.assertEqual(len(server.observations), 12)
 
         with patch.object(broker_task, "controlled_fixture", controlled):
             broker_task.BrokerTaskTests("test_controlled_egress_via_actual_codex_task").debug()
         self.assertTrue(upgrades)
         self.assertEqual(len(turns), 12)
         self.assertFalse(errors)
-
-
+        if requested := os.environ.get("AI_SUPERVISOR_OFFLINE_CAPTURE_DIR"):
+            directory = CONFIG.private_directory(Path(requested))
+            with (directory / "synthetic-websocket-success.json").open("x") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump({"upgrade_attempts": len(upgrades), "websocket_responses": len(turns),
+                           "https_responses": 0, "test": self.id()}, stream)
