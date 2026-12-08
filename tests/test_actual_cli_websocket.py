@@ -131,7 +131,8 @@ class WebSocketSuccess(unittest.TestCase):
                     yield destination, select_transport, server
                 self.assertEqual(len(server.observations), 12)
 
-        with patch.object(broker_task, "controlled_fixture", controlled):
+        with patch.object(broker_task, "controlled_fixture", controlled), \
+                patch.dict(os.environ, {"AI_SUPERVISOR_OFFLINE_CAPTURE_DIR": ""}):
             broker_task.BrokerTaskTests("test_controlled_egress_via_actual_codex_task").debug()
         self.assertTrue(upgrades)
         self.assertEqual(len(turns), 12)
