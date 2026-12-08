@@ -56,9 +56,18 @@ def controlled_fixture(root, fault=None):
     class PersistentResponses(Responses):
         protocol_version = "HTTP/1.1"
 
+        def do_GET(self):
+            if fault == "websocket_fallback":
+                self.server.upgrades.append((self.path, self.headers.get("Upgrade", "").lower()))
+                self.send_error(426, "synthetic websocket unavailable")
+            else:
+                self.send_error(405)
+
         def respond(self):
             index = len(self.server.observations)
             failure = {0: "http_failure", 7: "sse_disconnect"}.get(index) if fault == "recover" else fault
+            if fault == "websocket_fallback":
+                failure = None
             if failure and failure not in self.server.faults:
                 self.rfile.read(int(self.headers["content-length"]))
                 self.server.faults.append(failure)
@@ -84,6 +93,7 @@ def controlled_fixture(root, fault=None):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), PersistentResponses) as server:
         server.observations = []
         server.faults = []
+        server.upgrades = []
         server.release = threading.Event()
         server.builtins = False
         server.calls = CALLS
@@ -106,8 +116,12 @@ def controlled_fixture(root, fault=None):
             retries = 2 if fault else 0
             config = ('{name="fixture",base_url="https://fixture.invalid/v1",env_key="FIXTURE_AUTH",'
                       f'wire_api="responses",request_max_retries={retries},stream_max_retries={retries}' + '}')
+            features = []
+            if fault == "websocket_fallback":
+                config = config[:-1] + ",supports_websockets=true}"
+                features = ["--enable", "responses_websockets_v2"]
             argv = [*command[:-1], "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
-                    "-c", f"model_providers.fixture={config}", "-"]
+                    "-c", f"model_providers.fixture={config}", *features, "-"]
             return ([*wrapped[:-1], "--ro-bind", str(ca), "/fixture-ca.pem", "--"], argv,
                     {**env, "FIXTURE_AUTH": "synthetic-fixture", "CODEX_CA_CERTIFICATE": "/fixture-ca.pem"})
         try:
@@ -207,6 +221,9 @@ class BrokerTaskTests(TestCase):
     def test_transport_recovers_inside_one_cli_invocation(self):
         self.exercise(restart=False, egress=True, fault="recover")
 
+    def test_actual_cli_websocket_rejection_falls_back_to_https(self):
+        self.exercise(restart=False, egress=True, fault="websocket_fallback")
+
     def test_transport_timeout_does_not_restart_cli(self):
         self.exercise(restart=False, egress=True, fault="timeout")
 
@@ -265,6 +282,13 @@ class BrokerTaskTests(TestCase):
                     task = supervisor.run(task["id"])
                     observed = len(server.observations)
                     faults = list(server.faults)
+                    upgrades = list(server.upgrades)
+                if fault == "websocket_fallback":
+                    self.assertTrue(upgrades)
+                    self.assertTrue(all(path == "/v1/responses" and protocol == "websocket"
+                                        for path, protocol in upgrades), upgrades)
+                    self.assertEqual(cli_starts, [150])
+                    self.assertEqual(observed, 12)
                 if fault == "timeout":
                     self.assertEqual(faults, ["timeout"])
                     self.assertEqual(cli_starts, [8])
@@ -320,6 +344,14 @@ class BrokerTaskTests(TestCase):
                                               "package_sha256": PACKAGE_SHA256})
             requested_capture = os.environ.get("AI_SUPERVISOR_OFFLINE_CAPTURE_DIR")
             capture = CONFIG.private_directory(Path(requested_capture)) if requested_capture else None
+            if capture and fault == "websocket_fallback":
+                from aiprojectsupervisor.supervision.tasks import canonical
+
+                with (capture / "synthetic-websocket-fallback.json").open("xb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(canonical({"cli_version": raw["cli_version"], "runtime": raw["runtime"],
+                                            "cli_starts": len(cli_starts), "upgrade_attempts": len(upgrades),
+                                            "https_requests": observed, "verdict": task["decision"]["verdict"]}))
             if fault == "recover":
                 from aiprojectsupervisor.supervision.final_gate import RETRY_POLICY
                 from aiprojectsupervisor.supervision.responses import codex_reconnect_notice, events
