@@ -4,11 +4,10 @@ import json
 import os
 import re
 import stat
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-from ..settings import ResourceBlocked
-from .arena import TAIPEI
+from .arena import check_provider_window
 from .broker_task import PIPELINE
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION, pinned_install
 from .policy import BROKERED_AGENT_BLOCK
@@ -17,7 +16,6 @@ from .worktrees import git
 
 BASELINE = "9e2c50a64a65bf93a7f82388611af770fc2f4597"
 REQUIRED_TEST = "92b139d743b9464ebe5fd442f002039b4926465d15661e2e183843654e70d7b2"
-STOP = datetime(2026, 12, 7, 7, tzinfo=TAIPEI).timestamp()
 CLEANUP_SECONDS = 300
 RUNTIME = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
 RETRY_POLICY = {"supervisor_retry": "disabled", "provider_transport_retry": "provider_managed_bounded",
@@ -38,6 +36,18 @@ REQUIRED_RESULTS = (
     "test_resource_and_volume_guard", "test_transport_recovers_inside_one_cli_invocation",
     "test_transport_timeout_does_not_restart_cli", "test_replayed_mutation_with_fresh_rpc_id_is_denied",
     "test_tool_budget_cannot_reset_inside_session",
+    "test_valid_authorization_window",
+    "test_window_not_yet_open",
+    "test_expired_window",
+    "test_revoked_authorization",
+    "test_scope_mismatch",
+    "test_missing_authorization",
+    "test_policy_fingerprint_mismatch",
+    "test_freeze_blocks_heavy_work",
+    "test_restart_preserves_freeze",
+    "test_synthetic_clock_cannot_change_system_time_check",
+    "test_synthetic_clock_cannot_authorize_provider",
+    "test_timezone_and_midnight_boundaries",
 )
 
 
@@ -68,16 +78,17 @@ def source_trees(root):
     return {path: git(root, "rev-parse", f"HEAD:{path}").decode().strip() for path in paths}
 
 
-def require_gate(settings, task, *, now=None):
-    return verify_offline(settings, task, now=now)
+def require_gate(settings, task):
+    now = datetime.now(timezone.utc).timestamp()
+    through = datetime.fromtimestamp((task.get("started_at") or now) + 3600 + CLEANUP_SECONDS, timezone.utc)
+    authorization = {operation: check_provider_window(settings, task["id"], operation, task["policy_sha"],
+                                                       through=through)
+                     for operation in ("provider", "heavy")}
+    return verify_offline(settings, task, authorization=authorization)
 
 
-def verify_offline(settings, task, *, now=None):
+def verify_offline(settings, task, *, authorization=None):
     spec = task["spec"]
-    now = datetime.now(TAIPEI).timestamp() if now is None else now
-    deadline = (task.get("started_at") or now) + 3600
-    if deadline + CLEANUP_SECONDS > STOP or now >= STOP:
-        raise ResourceBlocked("Arena U11 07:00 cutoff requires the full acceptance window and cleanup buffer")
     try:
         if not re.fullmatch(r"[a-f0-9]{32}", task["id"]):
             raise ValueError("invalid task identity")
@@ -112,6 +123,8 @@ def verify_offline(settings, task, *, now=None):
                     "source_trees": source_trees(settings.root), "runtime": RUNTIME, "cli_version": VERSION,
                     "retry_policy": RETRY_POLICY,
                     "egress": {"hosts": ["chatgpt.com"], "port": 443, "attempts": 256, "connections": 32, "handlers": 8}}
+        if authorization is not None:
+            expected["execution_authorization"] = authorization
         if any(binding[key] != value for key, value in expected.items()):
             raise ValueError("gate binding differs")
         pinned_install(settings)

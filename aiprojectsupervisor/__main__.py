@@ -14,6 +14,7 @@ from .process import Runner
 from .settings import ResourceBlocked, Settings
 from .supervision import cli as task_cli
 from .supervision.arena import check_provider_window
+from .supervision.tasks import fingerprint
 
 
 def build_agent(name: str, settings: Settings, runner: Runner) -> Agent:
@@ -107,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
             temporary = settings.private_directory(settings.runtime / "tmp")
             runner = Runner(temporary, settings.output_limit, settings.verify_execution_storage)
             if args.command == "copilot-login":
+                scope = "login:copilot:legacy"
+                check_provider_window(settings, scope, "provider_login", fingerprint({"scope": scope}))
                 return copilot_login(settings, runner)
             agent = build_agent(args.agent, settings, runner)
             if args.command == "probe":
@@ -124,7 +127,9 @@ def main(argv: list[str] | None = None) -> int:
             if len(data) > 65536 or not data.strip():
                 raise ValueError("prompt must contain between 1 and 65536 UTF-8 bytes")
             if args.agent in {"codex", "copilot"}:
-                check_provider_window()
+                scope = f"legacy:{args.agent}:{workspace}"
+                check_provider_window(settings, scope, "provider",
+                                      fingerprint({"scope": scope, "timeout": settings.timeout}))
             result = agent.run(Request(data.decode("utf-8"), workspace, settings.timeout))
             settings.verify_execution_storage()
             record(settings.runtime / "runs.jsonl", result)

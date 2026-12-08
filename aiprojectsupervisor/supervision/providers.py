@@ -27,7 +27,7 @@ from .arena import check_provider_window
 from .policy import PolicyViolation
 from .responses import PROMPT_VERSION, ROLE_EXAMPLES, ROLE_SCHEMAS, SCHEMA_VERSION
 from .sandbox import SandboxUnavailable, sandbox_argv
-from .tasks import canonical
+from .tasks import canonical, fingerprint
 
 
 ADAPTERS = {"codex": CODEX_VERSION, "copilot": "1.0.120"}
@@ -219,6 +219,8 @@ def executable_for(settings: Settings, provider: str) -> tuple[str, Path | None]
 
 
 def login_role(settings: Settings, provider: str, role: str) -> int:
+    scope = f"login:{provider}:{role}"
+    check_provider_window(settings, scope, "provider_login", fingerprint({"scope": scope}))
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("role authorization requires a foreground terminal")
     executable, install = executable_for(settings, provider)
@@ -275,8 +277,10 @@ def role_secrets(auth: Path, provider: str) -> tuple[bytes, ...]:
 
 
 class ProviderRole:
-    def __init__(self, settings: Settings, provider: str, role: str, root: Path, runner: Runner):
+    def __init__(self, settings: Settings, provider: str, role: str, root: Path, runner: Runner, *,
+                 task_scope=None):
         self.settings = settings
+        self.task_scope = task_scope
         self.provider = provider
         self.role = role
         self.root = root
@@ -285,7 +289,8 @@ class ProviderRole:
         self.egress_evidence = None
 
     def run_brokered(self, request: Request, capture, session, *, synthetic=None, synthetic_egress=None) -> Result:
-        check_provider_window()
+        task, policy_sha = self.task_scope or ("", "")
+        check_provider_window(self.settings, task, "provider", policy_sha)
         if self.provider != "codex" or self.role != "developer":
             raise PolicyViolation("unsupported brokered role")
         executable, install = executable_for(self.settings, self.provider)
@@ -364,7 +369,8 @@ class ProviderRole:
         return {"policy": snapshot, "connections": observations, "usage": usage}
 
     def _run_proposal(self, request: Request, capture, *, egress_socket=None) -> Result:
-        check_provider_window()
+        task, policy_sha = self.task_scope or ("", "")
+        check_provider_window(self.settings, task, "provider", policy_sha)
         reason = auth_reason(self.settings, self.provider, self.role)
         if reason:
             return Result(self.provider, Status.AUTH_REQUIRED, error=reason)

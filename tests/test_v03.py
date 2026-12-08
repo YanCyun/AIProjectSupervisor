@@ -4,14 +4,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import timedelta
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from aiprojectsupervisor.agent import Request, Result, Status
 from aiprojectsupervisor.process import Runner
 from aiprojectsupervisor.settings import ResourceBlocked, Settings
-from aiprojectsupervisor.supervision.arena import U11_END, U11_PREFLIGHT, check_provider_window
+from aiprojectsupervisor.supervision.arena import check_provider_window
 from aiprojectsupervisor.supervision.budget import ActiveBudgetExhausted, Meter, wait_usage
 from aiprojectsupervisor.supervision.claude import ClaudeFixtureAdapter
 from aiprojectsupervisor.supervision.credentials import Lifecycle, backup, observe
@@ -88,10 +88,9 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(json.loads(result.response)["verdict"], "APPROVE")
 
     def test_arena_window_is_fail_closed(self):
-        check_provider_window(U11_PREFLIGHT - timedelta(seconds=1))
-        for instant in (U11_PREFLIGHT, U11_END, U11_END + timedelta(hours=2)):
+        with tempfile.TemporaryDirectory(dir=CONFIG.runtime) as root:
             with self.assertRaises(ResourceBlocked):
-                check_provider_window(instant)
+                check_provider_window(replace(CONFIG, root=Path(root)), "unapproved", "provider", "a" * 64)
 
 
 class VolumeTests(unittest.TestCase):

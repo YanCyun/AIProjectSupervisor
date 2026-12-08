@@ -36,15 +36,13 @@ class FinalGateTests(unittest.TestCase):
             "routing": {role: {"providers": ["codex"], "max_fallback": 0, "fallback_on": []}
                         for role in ("developer", "reviewer")},
         }}
-        self.now = gate.STOP - 4000
 
-    def test_missing_manifest_and_original_freeze_cutoff_fail_closed(self):
+    def test_missing_manifest_and_authorization_fail_closed(self):
         with self.assertRaises(SandboxUnavailable):
-            gate.require_gate(self.settings, self.task, now=self.now)
-        with self.assertRaises(ResourceBlocked):
-            gate.require_gate(self.settings, self.task, now=gate.STOP - 3899)
-        with self.assertRaises(ResourceBlocked):
-            gate.require_gate(self.settings, self.task, now=gate.STOP)
+            gate.verify_offline(self.settings, self.task)
+        with patch.object(gate, "check_provider_window", side_effect=ResourceBlocked("active freeze")):
+            with self.assertRaises(ResourceBlocked):
+                gate.require_gate(self.settings, self.task)
 
     def test_bound_revised_policy_authorizes_only_matching_evidence(self):
         base = self.settings.runtime / "final-gate" / self.task["id"]
@@ -66,7 +64,8 @@ class FinalGateTests(unittest.TestCase):
                             "cli_starts": 1, "developer_invocations": 1, "http_failure": 1,
                             "sse_disconnect": 1, "sse_requests": 12, "reconnect_notices": 1, "tool_calls": 11,
                             "egress": {"state": "CLOSED", "reserved": 3}}).encode()
-        manifest = {"task": self.task["id"], "policy_sha": self.task["policy_sha"], "baseline": gate.BASELINE,
+        auth = {"classification": "SYSTEM_CLOCK", "evidence_binding": "fixture"}
+        manifest = {"execution_authorization": dict.fromkeys(("provider", "heavy"), auth),"task": self.task["id"], "policy_sha": self.task["policy_sha"], "baseline": gate.BASELINE,
                     "required_test_sha": gate.REQUIRED_TEST, "developer_mode": "BROKERED_AGENT",
                     "roles": {"developer": "codex", "reviewer": "codex"}, "source_trees": {"fixture": "tree"},
                     "runtime": gate.RUNTIME, "cli_version": gate.VERSION, "egress": egress,
@@ -80,20 +79,21 @@ class FinalGateTests(unittest.TestCase):
             path.chmod(0o600)
         with patch.object(gate, "source_trees", return_value={"fixture": "tree"}), \
                 patch.object(gate, "pinned_install"), patch.object(gate, "git", return_value=b"fixture"), \
-                patch.object(gate, "REQUIRED_TEST", gate.sha(b"fixture")):
+                patch.object(gate, "REQUIRED_TEST", gate.sha(b"fixture")), \
+                patch.object(gate, "check_provider_window", return_value=auth):
             manifest["required_test_sha"] = gate.REQUIRED_TEST
             (base / "binding.json").write_text(json.dumps(manifest))
-            self.assertEqual(len(gate.verify_offline(self.settings, self.task, now=self.now)), 64)
-            self.assertEqual(len(gate.require_gate(self.settings, self.task, now=self.now)), 64)
+            self.assertEqual(len(gate.verify_offline(self.settings, self.task)), 64)
+            self.assertEqual(len(gate.require_gate(self.settings, self.task)), 64)
             (base / "binding.json").write_text(json.dumps({**manifest, "retry_policy": "unbounded"}))
             with self.assertRaisesRegex(SandboxUnavailable, "binding differs"):
-                gate.require_gate(self.settings, self.task, now=self.now)
+                gate.require_gate(self.settings, self.task)
             (base / "binding.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(SandboxUnavailable, "binding differs"):
-                gate.verify_offline(self.settings, {**self.task, "policy_sha": "other"}, now=self.now)
+                gate.verify_offline(self.settings, {**self.task, "policy_sha": "other"})
             (base / "regression.log").write_bytes(logs + b"\n")
             with self.assertRaisesRegex(SandboxUnavailable, "fingerprint differs"):
-                gate.verify_offline(self.settings, self.task, now=self.now)
+                gate.verify_offline(self.settings, self.task)
 
     def test_pinned_cli_rejects_retry_controls_on_built_in_openai(self):
         install = pinned_install(CONFIG)

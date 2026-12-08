@@ -4,7 +4,6 @@ import tempfile
 from pathlib import Path
 
 from ..agent import Status
-from .arena import check_provider_window
 from .policy import PolicyViolation
 from .sandbox import sandbox_argv
 
@@ -68,7 +67,6 @@ def run_action(action: dict, workspace: Path, scratch: Path, runner, runtime: Pa
 
 
 def run_plan(plan: list, workspace: Path, runner, guard, *, runtime: Path | None = None) -> list[dict]:
-    check_provider_window()
     output = []
     with tempfile.TemporaryDirectory(dir=runner.temporary) as work:
         for action in plan:

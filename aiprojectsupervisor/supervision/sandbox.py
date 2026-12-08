@@ -6,7 +6,6 @@ from pathlib import Path
 from ..agent import Status
 from ..process import Runner
 from .policy import PolicyViolation
-from .arena import check_provider_window
 
 
 class SandboxUnavailable(ValueError):
@@ -46,7 +45,6 @@ def sandbox_probe(workspace: Path, temporary: Path, runner: Runner) -> None:
 
 
 def run_test(test: dict, workspace: Path, temporary: Path, runner: Runner, timeout: float) -> dict:
-    check_provider_window()
     env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "TMP": "/tmp",
            "TEMP": "/tmp", "PYTHONDONTWRITEBYTECODE": "1", **test["environment"]}
     with tempfile.TemporaryDirectory(dir=temporary) as tmp:

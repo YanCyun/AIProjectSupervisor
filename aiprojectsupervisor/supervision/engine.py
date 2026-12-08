@@ -151,11 +151,13 @@ class Supervisor:
     def guard(self, task_id: str, deadline: float) -> None:
         self.settings.verify_execution_storage()
         self.settings.verify_volume(self.base / task_id)
+        task = self.store.get(task_id)
+        check_provider_window(self.settings, task_id, "heavy", task["policy_sha"])
         if self.meter is not None:
             self.meter.check()
         if self.store.paused(task_id):
             raise Paused("operator requested pause")
-        if self.store.get(task_id)["cancel_requested"]:
+        if task["cancel_requested"]:
             raise Cancelled("operator requested cancellation")
         if time.time() >= deadline:
             raise BudgetExhausted("task wall time exhausted")
@@ -233,6 +235,7 @@ class Supervisor:
 
     def preflight(self, task: dict) -> dict:
         self.settings.verify_execution_storage()
+        check_provider_window(self.settings, task["id"], "heavy", task["policy_sha"])
         source = self.validate(task)
         sandbox = self.settings.private_directory(self.base / "preflight")
         runner = Runner(sandbox, self.settings.output_limit, self.settings.verify_execution_storage)
@@ -314,8 +317,9 @@ class Supervisor:
             if factory is not None or provider != "codex" or role not in {"developer", "reviewer"}:
                 raise SandboxUnavailable(BROKERED_AGENT_BLOCK)
             gate_sha = require_gate(self.settings, task)
+        authorization = None
         if factory is None:
-            check_provider_window()
+            authorization = check_provider_window(self.settings, task["id"], "provider", task["policy_sha"])
         brokered = role == "developer" and brokered_mode
         prompt = request.prompt if factory else provider_prompt(provider, role, request, brokered=brokered)
         wire = "mock" if factory else provider
@@ -333,6 +337,8 @@ class Supervisor:
         }
         if factory is None and provider == "codex":
             binding["runtime"] = {"executable_sha256": EXECUTABLE_SHA256, "package_sha256": PACKAGE_SHA256}
+        if authorization is not None:
+            binding["execution_authorization"] = authorization
         if gate_sha is not None:
             binding["offline_gate_sha"] = gate_sha
             binding["retry_policy"] = RETRY_POLICY
@@ -357,8 +363,15 @@ class Supervisor:
             if factory is None:
                 root = self.settings.private_directory(self.base / task["id"] / f"{role}-invocation-{invocation}")
                 tmp = self.settings.private_directory(root / "runner")
-                local_runner = Runner(tmp, self.settings.output_limit, partial(self.guard, task["id"], deadline))
-                port = ProviderRole(self.settings, provider, role, root, local_runner)
+                def provider_guard():
+                    self.guard(task["id"], deadline)
+                    current = check_provider_window(self.settings, task["id"], "provider", task["policy_sha"])
+                    if current != authorization:
+                        raise ResourceBlocked("provider authorization binding changed during execution")
+
+                local_runner = Runner(tmp, self.settings.output_limit, provider_guard)
+                port = ProviderRole(self.settings, provider, role, root, local_runner,
+                                    task_scope=(task["id"], task["policy_sha"]))
                 if brokered:
                     session = prepare(self.settings, task, binding, path, root,
                                       partial(self.guard, task["id"], deadline))

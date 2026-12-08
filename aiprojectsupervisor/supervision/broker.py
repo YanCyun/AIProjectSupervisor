@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 
 from ..process import Runner
-from .arena import check_provider_window
 from .policy import PolicyViolation, allow_operation, allow_path, content_check, relative_path
 from .tasks import canonical, fingerprint
 from .tools import cmake_distribution, run_action, tool_plan
@@ -65,7 +64,6 @@ class Broker:
         if any(self.scratch.iterdir()):
             raise PolicyViolation("worker scratch must start empty")
         self.guard()
-        check_provider_window()
         self.baseline = self.snapshot()
         self.expected_workspace = self.baseline
         self.results = {}
@@ -83,7 +81,6 @@ class Broker:
 
     def verify(self):
         self.guard()
-        check_provider_window()
         for path in (self.workspace, self.scratch, self.evidence.parent):
             if path.resolve() != path or path.stat().st_mode & 0o077:
                 raise PolicyViolation("broker directory no longer private")
