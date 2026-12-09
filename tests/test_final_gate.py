@@ -129,7 +129,7 @@ class FinalGateTests(unittest.TestCase):
         completed = {"type": "turn.completed"}
 
         def stream(*events):
-            return b"\n".join(json.dumps(event).encode() for event in events) + b"\n"
+            return b"\n".join(json.dumps(event).encode() for event in ({"type": "turn.started"}, *events)) + b"\n"
 
         for wire in ("codex-controlled", "codex-brokered"):
             self.assertEqual(decode(wire, stream(notice, message, completed)).text, "{}")

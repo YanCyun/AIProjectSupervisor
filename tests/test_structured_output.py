@@ -57,6 +57,7 @@ class DecoderTests(unittest.TestCase):
 
     def test_codex_envelope(self):
         payload = stream(
+            {"type": "turn.started"},
             {"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": APPROVE}},
             {"type": "turn.completed"},
         )

@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-DECODER_VERSION = "4"
+DECODER_VERSION = "5"
 SCHEMA_VERSION = "2"
 PROMPT_VERSION = "3"
 VERDICTS = ("APPROVE", "REQUEST_CHANGES", "BLOCKED", "INCONCLUSIVE")
@@ -157,7 +157,7 @@ def events(data: bytes):
         if isinstance(identity, str):
             previous = ids.get(identity)
             if previous is not None:
-                if previous != event:
+                if previous != event or event["type"].startswith("turn."):
                     raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
                 continue
             ids[identity] = event
@@ -185,39 +185,66 @@ def codex_reconnect_notice(event: dict) -> bool:
 
 
 def codex_events(data: bytes, *, brokered=False, controlled=False) -> Decoded:
-    completed = False
+    started = completed = False
     messages = {}
+    open_items = {}
+    finished_items = {}
     for event in events(data):
         kind = event["type"]
         if kind == "error" and controlled and not completed and codex_reconnect_notice(event):
             continue
-        if kind in {"turn.failed", "error"}:
-            raise ResponseError(Failure.INCOMPLETE_STREAM)
-        if kind == "turn.completed":
-            if completed:
+        if completed:
+            raise ResponseError(Failure.AMBIGUOUS_RESPONSE if kind.startswith("turn.") else Failure.INCOMPLETE_STREAM)
+        if kind == "turn.started":
+            if started:
                 raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            started = True
+        elif kind == "turn.completed":
+            if not started or open_items:
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
             completed = True
+        elif kind.startswith("turn.") or kind == "error":
+            raise ResponseError(Failure.INCOMPLETE_STREAM)
         item = event.get("item")
-        if kind in {"item.started", "item.updated", "item.completed"} and isinstance(item, dict):
-            if brokered and item.get("type") == "mcp_tool_call":
+        if kind in {"item.started", "item.updated", "item.completed"}:
+            if not isinstance(item, dict):
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
+            # Exec can emit a local warning as a completed error item before turn start.
+            if not started and kind == "item.completed" and item.get("type") == "error":
+                continue
+            key, item_type = item.get("id"), item.get("type")
+            if not started or not isinstance(key, str) or not key or not isinstance(item_type, str):
+                raise ResponseError(Failure.INCOMPLETE_STREAM)
+            identity = (item_type, item.get("server"), item.get("tool"))
+            if key in finished_items:
+                if kind != "item.completed" or item != finished_items[key]:
+                    raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+                continue
+            if key in open_items and identity != open_items[key]:
+                raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+            if kind == "item.started":
+                if key in open_items:
+                    raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
+                open_items[key] = identity
+            elif kind == "item.updated":
+                if key not in open_items:
+                    raise ResponseError(Failure.INCOMPLETE_STREAM)
+            else:
+                open_items.pop(key, None)
+                finished_items[key] = item
+            if brokered and item_type == "mcp_tool_call":
                 from .broker import ARGUMENTS
-                if completed or item.get("server") != "broker" or item.get("tool") not in ARGUMENTS:
+                if item.get("server") != "broker" or item.get("tool") not in ARGUMENTS:
                     raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
                 if kind == "item.completed" and (item.get("status") != "completed" or item.get("error")):
                     raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
                 continue
-            if item.get("type") in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
+            if item_type in {"command_execution", "file_change", "mcp_tool_call", "web_search"}:
                 raise ResponseError(Failure.SEMANTIC_VALIDATION_FAILED)
-            if kind == "item.completed" and item.get("type") == "agent_message":
-                if completed or not isinstance(item.get("text"), str):
+            if kind == "item.completed" and item_type == "agent_message":
+                if not isinstance(item.get("text"), str):
                     raise ResponseError(Failure.INCOMPLETE_STREAM)
-                key = item.get("id")
-                if not isinstance(key, str):
-                    raise ResponseError(Failure.INCOMPLETE_STREAM)
-                message = Decoded(item["text"], public_model(item.get("model")))
-                if key in messages and messages[key] != message:
-                    raise ResponseError(Failure.AMBIGUOUS_RESPONSE)
-                messages[key] = message
+                messages[key] = Decoded(item["text"], public_model(item.get("model")))
     if not completed:
         raise ResponseError(Failure.INCOMPLETE_STREAM)
     return one_message(messages)
