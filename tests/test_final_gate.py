@@ -65,7 +65,8 @@ class FinalGateTests(unittest.TestCase):
                             "sse_disconnect": 1, "sse_requests": 12, "reconnect_notices": 1, "tool_calls": 11,
                             "egress": {"state": "CLOSED", "reserved": 3}}).encode()
         auth = {"classification": "SYSTEM_CLOCK", "evidence_binding": "fixture"}
-        manifest = {"execution_authorization": dict.fromkeys(("provider", "heavy"), auth),"task": self.task["id"], "policy_sha": self.task["policy_sha"], "baseline": gate.BASELINE,
+        manifest = {"runtime_dependencies": gate.runtime_ca_manifest(),
+                    "execution_authorization": dict.fromkeys(("provider", "heavy"), auth),"task": self.task["id"], "policy_sha": self.task["policy_sha"], "baseline": gate.BASELINE,
                     "required_test_sha": gate.REQUIRED_TEST, "developer_mode": "BROKERED_AGENT",
                     "roles": {"developer": "codex", "reviewer": "codex"}, "source_trees": {"fixture": "tree"},
                     "runtime": gate.RUNTIME, "cli_version": gate.VERSION, "egress": egress,
@@ -85,6 +86,9 @@ class FinalGateTests(unittest.TestCase):
             (base / "binding.json").write_text(json.dumps(manifest))
             self.assertEqual(len(gate.verify_offline(self.settings, self.task)), 64)
             self.assertEqual(len(gate.require_gate(self.settings, self.task)), 64)
+            (base / "binding.json").write_text(json.dumps({**manifest, "runtime_dependencies": {}}))
+            with self.assertRaisesRegex(SandboxUnavailable, "binding differs"):
+                gate.require_gate(self.settings, self.task)
             (base / "binding.json").write_text(json.dumps({**manifest, "retry_policy": "unbounded"}))
             with self.assertRaisesRegex(SandboxUnavailable, "binding differs"):
                 gate.require_gate(self.settings, self.task)

@@ -26,6 +26,7 @@ from .egress import CodexEgressPolicy, endpoint as egress_endpoint
 from .arena import check_provider_window
 from .policy import PolicyViolation
 from .responses import PROMPT_VERSION, ROLE_EXAMPLES, ROLE_SCHEMAS, SCHEMA_VERSION
+from .runtime_ca import DEVELOPER_ENV, REVIEWER_ENV, mount_runtime_ca
 from .sandbox import SandboxUnavailable, sandbox_argv
 from .tasks import canonical, fingerprint
 
@@ -201,7 +202,10 @@ class Transport:
         if inference and self.egress_socket is not None:
             if self.settings is None:
                 raise PolicyViolation("missing controlled inference settings")
-            args, argv = with_egress(self.settings, [*args, "--"], argv, self.egress_socket)
+            if self.auth.name != "auth.json" or self.provider_install is None:
+                raise PolicyViolation("controlled inference requires the pinned Codex runtime")
+            wrapped, env = mount_runtime_ca([*args, "--"], env)
+            args, argv = with_egress(self.settings, wrapped, argv, self.egress_socket)
             return self.runner.run([*args, *argv], self.workspace, env, timeout, stdin)
         return self.runner.run([*args, "--", *argv], self.workspace, env, timeout, stdin)
 
@@ -313,8 +317,7 @@ class ProviderRole:
         with (tmp / "broker-schema.json").open("xb") as stream:
             stream.write(canonical(ROLE_SCHEMAS["developer"]))
         (tmp / "home").mkdir(mode=0o700)
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp/home", "TMPDIR": "/tmp",
-               "CODEX_HOME": "/agent/vendor", "CODEX_SQLITE_HOME": "/tmp/home", "XDG_CACHE_HOME": "/tmp/home"}
+        env = DEVELOPER_ENV.copy()
         adapter = BrokeredCodex(executable, runner, empty, env)
         prompt = provider_prompt(self.provider, self.role, request, brokered=True).encode()
         with ExitStack() as stack:
@@ -330,6 +333,7 @@ class ProviderRole:
             if synthetic is not None:
                 wrapped, command, env = synthetic(wrapped, command, env)
             else:
+                wrapped, env = mount_runtime_ca(wrapped, env)
                 command[-1:-1] = ["-c", 'chatgpt_base_url="https://chatgpt.com/backend-api/"']
             observations = None
             if synthetic is None or synthetic_egress is not None:
@@ -388,7 +392,7 @@ class ProviderRole:
             "XDG_DATA_HOME": "/agent/data", "XDG_STATE_HOME": "/agent/state",
         }
         if self.provider == "codex":
-            env.update(CODEX_HOME="/agent/vendor", CODEX_SQLITE_HOME="/agent/sqlite")
+            env = REVIEWER_ENV.copy()
             with (private / "output-schema.json").open("xb") as stream:
                 stream.write(canonical(ROLE_SCHEMAS[self.role]))
             adapter = ProposalCodex(executable, transport, empty, env)

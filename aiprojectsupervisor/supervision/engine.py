@@ -28,6 +28,7 @@ from .final_gate import RETRY_POLICY, require_gate
 from .providers import ADAPTERS, ProviderRole, auth_reason, provider_prompt, role_auth_file
 from .responses import DECODER_VERSION, PROMPT_VERSION, SCHEMA_VERSION, Failure, ResponseError
 from .roles import FixtureRole, Role, RoleFailure, request_for
+from .runtime_ca import runtime_ca_manifest
 from .sandbox import SandboxUnavailable, gate, run_test, sandbox_probe
 from .tools import run_plan
 from .tasks import ACTIVE, Cancelled, EvidenceLimit, State, Store, canonical, fingerprint
@@ -241,9 +242,13 @@ class Supervisor:
         runner = Runner(sandbox, self.settings.output_limit, self.settings.verify_execution_storage)
         sandbox_probe(source, sandbox, runner)
         self.settings.verify_execution_storage()
-        return {"baseline": task["spec"]["baseline"], "policy_sha": task["policy_sha"],
-                "unsupported_providers": self.unavailable(task), "namespace": "bubblewrap",
-                **self.snapshot_usage(self.settings)}
+        unsupported = self.unavailable(task)
+        result = {"baseline": task["spec"]["baseline"], "policy_sha": task["policy_sha"],
+                  "unsupported_providers": unsupported, "namespace": "bubblewrap",
+                  **self.snapshot_usage(self.settings)}
+        if not unsupported and self.synthetic_broker is None and task["spec"].get("developer_mode") == "BROKERED_AGENT":
+            result["runtime_dependencies"] = runtime_ca_manifest()
+        return result
 
     def vault(self, task_id: str) -> Vault:
         return Vault(self.settings, self.store, self.base / task_id / "response-evidence")
@@ -340,6 +345,7 @@ class Supervisor:
         if authorization is not None:
             binding["execution_authorization"] = authorization
         if gate_sha is not None:
+            binding["runtime_dependencies"] = runtime_ca_manifest()
             binding["offline_gate_sha"] = gate_sha
             binding["retry_policy"] = RETRY_POLICY
         task = self.store.save(task, "invocation", binding, pending=role,

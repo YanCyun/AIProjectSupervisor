@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from aiprojectsupervisor.agent import Request, Status
 from aiprojectsupervisor.process import Runner
-from aiprojectsupervisor.supervision import providers
+from aiprojectsupervisor.supervision import providers, runtime_ca
 from aiprojectsupervisor.supervision.codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION
 from aiprojectsupervisor.supervision.evidence import Vault, analyze, from_raw, sha
 from aiprojectsupervisor.supervision.tasks import Store
@@ -94,7 +94,6 @@ class PinnedReviewerTests(unittest.TestCase):
                 def sandbox(workspace, temporary, cwd, *, network=False):
                     self.assertFalse(network)
                     argv = original_sandbox(workspace, temporary, cwd, network=network)
-                    argv[-1:-1] = ["--ro-bind", str(root / "test-ca.pem"), "/fixture-ca.pem"]
                     return argv
 
                 def run(transport, argv, cwd, env, timeout, stdin=b""):
@@ -121,10 +120,13 @@ os.execv(sys.argv[1], sys.argv[1:])
                         argv = ["/usr/bin/python3", "-c", probe, *argv[:-1],
                                 "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
                                 "-c", f"model_providers.fixture={config}", "-"]
-                        env = {**env, "FIXTURE_AUTH": "synthetic-fixture", "CODEX_CA_CERTIFICATE": "/fixture-ca.pem"}
+                        env = {**env, "FIXTURE_AUTH": "synthetic-fixture"}
                     return original_run(transport, argv, cwd, env, timeout, stdin)
 
-                with patch.object(providers, "egress_endpoint", endpoint), \
+                ca = root / "test-ca.pem"
+                with patch.object(runtime_ca, "CA_SOURCE", ca), \
+                        patch.object(runtime_ca, "CA_SHA256", sha(ca.read_bytes())), \
+                        patch.object(providers, "egress_endpoint", endpoint), \
                         patch.object(providers, "sandbox_argv", sandbox), \
                         patch.object(providers.Transport, "run", run):
                     result = role.run(request, capture, controlled_binding=binding)

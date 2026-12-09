@@ -12,6 +12,7 @@ from .arena import check_provider_window
 from .broker_task import PIPELINE
 from .codex_runtime import EXECUTABLE_SHA256, PACKAGE_SHA256, VERSION, pinned_install
 from .policy import BROKERED_AGENT_BLOCK
+from .runtime_ca import runtime_ca_manifest
 from .sandbox import SandboxUnavailable
 from .worktrees import git
 
@@ -37,6 +38,8 @@ REQUIRED_RESULTS = (
     "test_resource_and_volume_guard", "test_transport_recovers_inside_one_cli_invocation",
     "test_transport_timeout_does_not_restart_cli", "test_replayed_mutation_with_fresh_rpc_id_is_denied",
     "test_tool_budget_cannot_reset_inside_session",
+    "test_pinned_cli_ca_differential", "test_ca_preflight_negative_cases",
+    "test_ca_mount_is_read_only_and_isolated",
     "test_valid_authorization_window",
     "test_window_not_yet_open",
     "test_expired_window",
@@ -124,6 +127,7 @@ def verify_offline(settings, task, *, authorization=None):
                     "source_trees": source_trees(settings.root), "runtime": RUNTIME, "cli_version": VERSION,
                     "retry_policy": RETRY_POLICY,
                     "egress": {"hosts": ["chatgpt.com"], "port": 443, "attempts": 256, "connections": 32, "handlers": 8}}
+        expected["runtime_dependencies"] = runtime_ca_manifest()
         if authorization is not None:
             expected["execution_authorization"] = authorization
         if any(binding[key] != value for key, value in expected.items()):
