@@ -1,6 +1,8 @@
 """Loopback-only CA differential with the actual pinned CLI and broker mounts."""
 import socket
 import hashlib
+import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +27,7 @@ class RuntimeCAExperiment(unittest.TestCase):
         self.assertNotEqual(Path("/proc/self/ns/net").stat(), Path("/proc/1/ns/net").stat())
         CONFIG.verify_execution_storage()
         install = pinned_install(CONFIG)
+        results = {}
         with tempfile.TemporaryDirectory(dir=CONFIG.private_directory(CONFIG.runtime / "workspaces")) as name:
             root = Path(name)
             other, key = root / "other.pem", root / "other-key.pem"
@@ -78,10 +81,12 @@ class RuntimeCAExperiment(unittest.TestCase):
                             raw = runner.run([*wrapped, *command], empty, env, 20, b"Return the synthetic result.")
                         self.assertFalse(errors)
                         combined = (raw.stdout + raw.stderr).lower()
-                        print(case, raw.status, raw.code, len(server.upgrades), len(server.observations),
-                              {word.decode(): word in combined for word in
-                               (b"certificate", b"unknownissuer", b"causedasendentity", b"tls", b"falling back", b"error sending request")},
-                              flush=True)
+                        results[case] = {
+                            "status": raw.status, "exit_code": raw.code,
+                            "wss_upgrades": len(server.upgrades), "https_requests": len(server.observations),
+                            "unknown_issuer": b"unknownissuer" in combined,
+                            "invalid_leaf": b"causedasendentity" in combined,
+                        }
                         if case == "B":
                             self.assertEqual(raw.code, 0)
                             self.assertEqual(len(server.upgrades), 1)
@@ -90,3 +95,8 @@ class RuntimeCAExperiment(unittest.TestCase):
                             self.assertIn(raw.code, (1, -9))
                             self.assertIn(b"causedasendentity" if case == "D" else b"unknownissuer", combined)
                             self.assertEqual((len(server.upgrades), len(server.observations)), (0, 0))
+        if requested := os.environ.get("AI_SUPERVISOR_OFFLINE_CAPTURE_DIR"):
+            directory = CONFIG.private_directory(Path(requested))
+            with (directory / "synthetic-ca-differential.json").open("x") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(results, stream, sort_keys=True)
