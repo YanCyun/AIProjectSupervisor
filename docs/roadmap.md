@@ -27,3 +27,16 @@ V0.1 已發布。V0.2 工作流及離線驗收已完成，真實端對端待角�
 V0.3 採 Codex-first。新任務預設 Codex Developer 和獨立 Codex Reviewer，Copilot 仍可由政策選擇，Claude 先保留實驗性 transport。 [V0.3 Release Readiness](v0.3-readiness.md)
 
 V0.3 的 Developer Tool Execution 以 Brokered Agent 為驗收路徑。Native Agent 維持 SECURITY_BLOCKED。 [內部 MCP Tool Broker 驗收](v0.3-mcp-broker.md)
+
+## V0.3 App Server 與提前執行的 V0.4 Gateway P0
+
+| 階段 | 範圍 |
+| --- | --- |
+| V0.3 App Server | 維持 PARTIAL_PASS／Freeze。保留 P1 協定、P2 RPC／OS 隔離、P3 結構化證據、P4 取消／Crash、P5 正式整合；完整 Offline Validation、Real Acceptance、Release Closure 仍待授權。 [設計](v0.3-app-server-production-integration-design.md) |
+| V0.4 P0 | 提前獨立執行官方支援調查、Plus／iOS、最小 Gateway PoC、多專案合成、安全與實際帳號驗收。 [P0 報告](v0.4-collaboration-gateway-p0.md) |
+| V0.4 P1 | Read-only Collaboration。Project 狀態、Git Diff、Evidence、驗收與資源 |
+| V0.4 P2 | Controlled Task Collaboration。提交、回饋、取消、授權及受控執行 |
+| V0.4 P3 | Autonomous Collaboration。修復迴圈、非同步任務、事件、斷線恢復及持久化 |
+| V0.4 後續 | Remote MCP、LINE、systemd、遠端任務控制 |
+| V0.5 | 多專案排程、共用資源、優先級、Provider Quota、跨專案協調 |
+| V1.0 | 自主開發、獨立監督、驗收及跨專案管理 |
