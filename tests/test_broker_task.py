@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
+import hashlib
 import tempfile
 import os
 import signal
@@ -16,6 +17,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 
 from aiprojectsupervisor.settings import Settings
+from aiprojectsupervisor.supervision import runtime_ca
 from aiprojectsupervisor.supervision.broker_task import PIPELINE
 from aiprojectsupervisor.supervision.engine import Supervisor
 from aiprojectsupervisor.supervision.tasks import State
@@ -32,7 +34,7 @@ def synthetic_transport(wrapped, command, env):
 
 
 @contextmanager
-def controlled_fixture(root, fault=None):
+def controlled_fixture(root, fault=None, *, mount_ca=True):
     sys.path.insert(0, str(ROOT / "tests/fixtures"))
     try:
         from codex_protocol import CALLS, Responses
@@ -122,8 +124,11 @@ def controlled_fixture(root, fault=None):
                 features = ["--enable", "responses_websockets_v2"]
             argv = [*command[:-1], "-c", 'model_provider="fixture"', "-c", 'model="gpt-5.4"',
                     "-c", f"model_providers.fixture={config}", *features, "-"]
-            return ([*wrapped[:-1], "--ro-bind", str(ca), "/fixture-ca.pem", "--"], argv,
-                    {**env, "FIXTURE_AUTH": "synthetic-fixture", "CODEX_CA_CERTIFICATE": "/fixture-ca.pem"})
+            if mount_ca:
+                with patch.object(runtime_ca, "CA_SOURCE", ca), \
+                        patch.object(runtime_ca, "CA_SHA256", hashlib.sha256(ca.read_bytes()).hexdigest()):
+                    wrapped, env = runtime_ca.mount_runtime_ca(wrapped, env)
+            return wrapped, argv, {**env, "FIXTURE_AUTH": "synthetic-fixture"}
         try:
             yield destination, transport, server
         finally:

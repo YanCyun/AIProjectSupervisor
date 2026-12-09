@@ -32,7 +32,7 @@ class RuntimeCAExperiment(unittest.TestCase):
                             "-pkeyopt", "ec_paramgen_curve:prime256v1", "-days", "1",
                             "-subj", "/CN=unrelated.invalid", "-keyout", str(key), "-out", str(other)],
                            check=True, timeout=5, capture_output=True)
-            with controlled_fixture(root, "websocket_fallback") as (destination, transport, server):
+            with controlled_fixture(root, "websocket_fallback", mount_ca=False) as (destination, transport, server):
                 server.calls = []
                 server.final = {"ok": True}
                 valid_ca = root / "test-ca.pem"
@@ -67,7 +67,6 @@ class RuntimeCAExperiment(unittest.TestCase):
                             wrapped[-1:-1] = ["--ro-bind", str(install), "/provider"]
                             command = [SANDBOX_EXECUTABLE, *BrokeredCodex(SANDBOX_EXECUTABLE, runner, empty, env).invocation()]
                             _, command, env = transport(wrapped, command, env)
-                            env.pop("CODEX_CA_CERTIFICATE")
                             command = [arg.replace("request_max_retries=2", "request_max_retries=0")
                                        .replace("stream_max_retries=2", "stream_max_retries=0")
                                        if arg.startswith("model_providers.fixture=") else arg for arg in command]
